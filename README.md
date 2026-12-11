@@ -5,7 +5,7 @@
 ## 功能
 
 - 支持 Chat Completions、Embeddings 和模型列表接口
-- 按公开模型名路由，可为同一模型配置多个上游 endpoint
+- 四层路由：公开模型 → 路由组 → 可共享的模型后端 → 实际接入点
 - 支持轮询、随机、加权、IP Hash 和主备路由
 - 支持 endpoint 级模型名映射、固定请求头和请求参数覆盖
 - 支持被动健康检查、失败冷却和并发限制
@@ -20,10 +20,12 @@
 
 复制 [config.example.json](config.example.json) 为 `config.json`，至少修改以下内容：
 
-- `route_groups.*.endpoints[].base_url`
-- `route_groups.*.endpoints[].api_key`
+- `backends.*.endpoints[].base_url`
+- `backends.*.endpoints[].api_key`
 - endpoint 或 model 对应的上游模型名
 - 客户端和 Admin token
+
+也可离线打开[单文件配置编辑器](config-editor.html)查看路由图或编辑 JSON。此版本不读取旧的组内 `endpoints`：升级前请按[配置说明](docs/configuration.md#四层路由)迁移，保留原文件备份。
 
 启动服务：
 

@@ -34,6 +34,7 @@ const (
 type Config struct {
 	Models       map[string]ModelConfig       `json:"models"`
 	RouteGroups  map[string]RouteGroupConfig  `json:"route_groups"`
+	Backends     map[string]BackendConfig     `json:"backends"`
 	HTTP         HTTPConfig                   `json:"http"`
 	Admin        AdminConfig                  `json:"admin"`
 	Auth         AuthConfig                   `json:"auth"`
@@ -119,9 +120,47 @@ type ModelConfig struct {
 }
 
 type RouteGroupConfig struct {
-	Strategy      string              `json:"strategy"`
-	PassiveHealth PassiveHealthConfig `json:"passive_health"`
-	Endpoints     []EndpointConfig    `json:"endpoints"`
+	Strategy         string              `json:"strategy"`
+	PassiveHealth    PassiveHealthConfig `json:"passive_health"`
+	Backends         []BackendRefConfig  `json:"backends"`
+	RequestDefaults  map[string]any      `json:"request_defaults,omitempty"`
+	RequestOverrides map[string]any      `json:"request_overrides,omitempty"`
+}
+
+func (g *RouteGroupConfig) UnmarshalJSON(data []byte) error {
+	type groupFields RouteGroupConfig
+	v := struct {
+		*groupFields
+		Endpoints json.RawMessage `json:"endpoints"`
+	}{groupFields: (*groupFields)(g)}
+	if err := json.Unmarshal(data, &v); err != nil {
+		return err
+	}
+	if v.Endpoints != nil {
+		return errors.New("route_group endpoints are no longer supported; use backends references instead")
+	}
+	return nil
+}
+
+type BackendRefConfig struct {
+	Backend          string         `json:"backend"`
+	Weight           int            `json:"weight,omitempty"`
+	MaxConcurrency   int            `json:"max_concurrency,omitempty"`
+	RequestDefaults  map[string]any `json:"request_defaults,omitempty"`
+	RequestOverrides map[string]any `json:"request_overrides,omitempty"`
+}
+
+type BackendConfig struct {
+	Strategy       string           `json:"strategy,omitempty"`
+	MaxConcurrency int              `json:"max_concurrency,omitempty"`
+	Endpoints      []EndpointConfig `json:"endpoints"`
+}
+
+func (b BackendConfig) EffectiveStrategy() string {
+	if b.Strategy == "" {
+		return StrategyFirstAvailable
+	}
+	return b.Strategy
 }
 
 type PassiveHealthConfig struct {
@@ -148,14 +187,7 @@ func LoadFile(path string) (*Config, error) {
 		return nil, err
 	}
 
-	var cfg Config
-	if err := json.Unmarshal(data, &cfg); err != nil {
-		return nil, err
-	}
-	if err := cfg.Validate(); err != nil {
-		return nil, err
-	}
-	return &cfg, nil
+	return DecodeJSON(data)
 }
 
 func DecodeJSON(data []byte) (*Config, error) {
@@ -223,6 +255,9 @@ func (c *Config) Validate() error {
 	if len(c.RouteGroups) == 0 {
 		return errors.New("route_groups must not be empty")
 	}
+	if len(c.Backends) == 0 {
+		return errors.New("backends must not be empty")
+	}
 	if c.HTTP.TimeoutSeconds < 0 {
 		return errors.New("http.timeout_seconds must not be negative")
 	}
@@ -267,8 +302,8 @@ func (c *Config) Validate() error {
 		if !validStrategy(group.Strategy) {
 			return fmt.Errorf("route_group %q has unsupported strategy %q", name, group.Strategy)
 		}
-		if len(group.Endpoints) == 0 {
-			return fmt.Errorf("route_group %q endpoints must not be empty", name)
+		if len(group.Backends) == 0 {
+			return fmt.Errorf("route_group %q backends must not be empty", name)
 		}
 		if group.PassiveHealth.FailureThreshold < 0 {
 			return fmt.Errorf("route_group %q passive_health.failure_threshold must not be negative", name)
@@ -277,38 +312,84 @@ func (c *Config) Validate() error {
 			return fmt.Errorf("route_group %q passive_health.cooldown_seconds must not be negative", name)
 		}
 		seen := map[string]struct{}{}
-		for i, ep := range group.Endpoints {
+		if err := validateOverlays(group.RequestDefaults, group.RequestOverrides); err != nil {
+			return fmt.Errorf("route_group %q: %w", name, err)
+		}
+		for i, ref := range group.Backends {
+			if strings.TrimSpace(ref.Backend) == "" {
+				return fmt.Errorf("route_group %q backends[%d].backend must not be empty", name, i)
+			}
+			if _, ok := c.Backends[ref.Backend]; !ok {
+				return fmt.Errorf("route_group %q references missing backend %q", name, ref.Backend)
+			}
+			if _, ok := seen[ref.Backend]; ok {
+				return fmt.Errorf("route_group %q has duplicate backend %q", name, ref.Backend)
+			}
+			seen[ref.Backend] = struct{}{}
+			if ref.Weight < 0 {
+				return fmt.Errorf("route_group %q backend %q weight must not be negative", name, ref.Backend)
+			}
+			if ref.MaxConcurrency < 0 {
+				return fmt.Errorf("route_group %q backend %q max_concurrency must not be negative", name, ref.Backend)
+			}
+			if err := validateOverlays(ref.RequestDefaults, ref.RequestOverrides); err != nil {
+				return fmt.Errorf("route_group %q backend %q: %w", name, ref.Backend, err)
+			}
+		}
+	}
+	for name, b := range c.Backends {
+		if strings.TrimSpace(name) == "" {
+			return errors.New("backend name must not be empty")
+		}
+		if !validStrategy(b.EffectiveStrategy()) {
+			return fmt.Errorf("backend %q has unsupported strategy %q", name, b.Strategy)
+		}
+		if b.MaxConcurrency < 0 {
+			return fmt.Errorf("backend %q max_concurrency must not be negative", name)
+		}
+		if len(b.Endpoints) == 0 {
+			return fmt.Errorf("backend %q endpoints must not be empty", name)
+		}
+		seen := map[string]struct{}{}
+		for i, ep := range b.Endpoints {
 			if strings.TrimSpace(ep.Name) == "" {
-				return fmt.Errorf("route_group %q endpoint %d name must not be empty", name, i)
+				return fmt.Errorf("backend %q endpoint %d name must not be empty", name, i)
 			}
 			if _, ok := seen[ep.Name]; ok {
-				return fmt.Errorf("route_group %q has duplicate endpoint %q", name, ep.Name)
+				return fmt.Errorf("backend %q has duplicate endpoint %q", name, ep.Name)
 			}
 			seen[ep.Name] = struct{}{}
 			if strings.TrimSpace(ep.BaseURL) == "" {
-				return fmt.Errorf("route_group %q endpoint %q base_url must not be empty", name, ep.Name)
+				return fmt.Errorf("backend %q endpoint %q base_url must not be empty", name, ep.Name)
 			}
 			for headerName := range ep.Headers {
 				if strings.TrimSpace(headerName) == "" {
-					return fmt.Errorf("route_group %q endpoint %q has empty header name", name, ep.Name)
+					return fmt.Errorf("backend %q endpoint %q has empty header name", name, ep.Name)
 				}
 			}
-			for fieldName := range ep.RequestDefaults {
-				if strings.TrimSpace(fieldName) == "" {
-					return fmt.Errorf("route_group %q endpoint %q has empty request_defaults field name", name, ep.Name)
-				}
-			}
-			for fieldName := range ep.RequestOverrides {
-				if strings.TrimSpace(fieldName) == "" {
-					return fmt.Errorf("route_group %q endpoint %q has empty request_overrides field name", name, ep.Name)
-				}
+			if err := validateOverlays(ep.RequestDefaults, ep.RequestOverrides); err != nil {
+				return fmt.Errorf("backend %q endpoint %q: %w", name, ep.Name, err)
 			}
 			if ep.Weight < 0 {
-				return fmt.Errorf("route_group %q endpoint %q weight must not be negative", name, ep.Name)
+				return fmt.Errorf("backend %q endpoint %q weight must not be negative", name, ep.Name)
 			}
 			if ep.MaxConcurrency < 0 {
-				return fmt.Errorf("route_group %q endpoint %q max_concurrency must not be negative", name, ep.Name)
+				return fmt.Errorf("backend %q endpoint %q max_concurrency must not be negative", name, ep.Name)
 			}
+		}
+	}
+	return nil
+}
+
+func validateOverlays(defaults, overrides map[string]any) error {
+	for key := range defaults {
+		if strings.TrimSpace(key) == "" {
+			return errors.New("empty request_defaults field name")
+		}
+	}
+	for key := range overrides {
+		if strings.TrimSpace(key) == "" {
+			return errors.New("empty request_overrides field name")
 		}
 	}
 	return nil

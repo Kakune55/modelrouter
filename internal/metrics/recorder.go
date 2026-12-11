@@ -34,6 +34,7 @@ type Counter struct {
 	Client                     string        `json:"client"`
 	Model                      string        `json:"model"`
 	RouteGroup                 string        `json:"route_group"`
+	Backend                    string        `json:"backend"`
 	Endpoint                   string        `json:"endpoint"`
 	Requests                   int64         `json:"requests"`
 	Successes                  int64         `json:"successes"`
@@ -63,6 +64,7 @@ type Event struct {
 	Model              string
 	UpstreamModel      string
 	RouteGroup         string
+	Backend            string
 	Endpoint           string
 	APIEndpoint        string
 	StatusCode         int
@@ -87,6 +89,7 @@ type EventRecord struct {
 	Client              string  `json:"client"`
 	Model               string  `json:"model"`
 	RouteGroup          string  `json:"route_group"`
+	Backend             string  `json:"backend"`
 	Endpoint            string  `json:"endpoint"`
 	StatusCode          int     `json:"status_code"`
 	DurationMS          float64 `json:"duration_ms"`
@@ -109,6 +112,7 @@ type Snapshot struct {
 	Items              []Counter                `json:"items"`
 	ByClient           []Counter                `json:"by_client"`
 	ByModel            []Counter                `json:"by_model"`
+	ByBackend          []Counter                `json:"by_backend"`
 	ByEndpoint         []Counter                `json:"by_endpoint"`
 	Recent             []EventRecord            `json:"recent,omitempty"`
 }
@@ -156,7 +160,7 @@ func NewRecorder() *Recorder {
 func (r *Recorder) Record(ev Event) {
 	now := time.Now()
 	success := ev.Err == nil && ev.StatusCode >= 200 && ev.StatusCode < 400
-	key := ev.Client + "\x00" + ev.Model + "\x00" + ev.RouteGroup + "\x00" + ev.Endpoint
+	key := ev.Client + "\x00" + ev.Model + "\x00" + ev.RouteGroup + "\x00" + ev.Backend + "\x00" + ev.Endpoint
 	shard := r.shardFor(key)
 	shard.mu.Lock()
 	counter := shard.series[key]
@@ -165,6 +169,7 @@ func (r *Recorder) Record(ev Event) {
 			Client:      ev.Client,
 			Model:       ev.Model,
 			RouteGroup:  ev.RouteGroup,
+			Backend:     ev.Backend,
 			Endpoint:    ev.Endpoint,
 			StatusCodes: map[int]int64{},
 		}
@@ -203,6 +208,7 @@ func (r *Recorder) Record(ev Event) {
 		Client:              ev.Client,
 		Model:               ev.Model,
 		RouteGroup:          ev.RouteGroup,
+		Backend:             ev.Backend,
 		Endpoint:            ev.Endpoint,
 		StatusCode:          ev.StatusCode,
 		DurationMS:          float64(ev.Duration.Microseconds()) / 1000,
@@ -251,9 +257,10 @@ func (r *Recorder) Snapshot() Snapshot {
 			"5m": summarizeWindow(recent, 300),
 		},
 		Items:      items,
-		ByClient:   aggregate(items, "client"),
-		ByModel:    aggregate(items, "model"),
-		ByEndpoint: aggregate(items, "endpoint"),
+		ByClient:   AggregateCounters(items, "client"),
+		ByModel:    AggregateCounters(items, "model"),
+		ByBackend:  AggregateCounters(items, "backend"),
+		ByEndpoint: AggregateCounters(items, "endpoint"),
 		Recent:     recent,
 	}
 	r.cacheMu.Lock()
@@ -312,7 +319,7 @@ func (r *Recorder) recentOrdered() []EventRecord {
 func (r *Recorder) shardFor(key string) *recorderShard {
 	h := fnv.New32a()
 	_, _ = h.Write([]byte(key))
-	return &r.shards[int(h.Sum32())%len(r.shards)]
+	return &r.shards[uint64(h.Sum32())%uint64(len(r.shards))]
 }
 
 func cloneCounter(counter *Counter) Counter {
@@ -328,6 +335,7 @@ func cloneSnapshot(snapshot Snapshot) Snapshot {
 	clone.Items = cloneCounters(snapshot.Items)
 	clone.ByClient = cloneCounters(snapshot.ByClient)
 	clone.ByModel = cloneCounters(snapshot.ByModel)
+	clone.ByBackend = cloneCounters(snapshot.ByBackend)
 	clone.ByEndpoint = cloneCounters(snapshot.ByEndpoint)
 	clone.Recent = append([]EventRecord(nil), snapshot.Recent...)
 	return clone
@@ -341,7 +349,8 @@ func cloneCounters(items []Counter) []Counter {
 	return out
 }
 
-func aggregate(items []Counter, dimension string) []Counter {
+// AggregateCounters groups detailed counters after any request-specific filtering.
+func AggregateCounters(items []Counter, dimension string) []Counter {
 	index := map[string]*Counter{}
 	for _, item := range items {
 		key := aggregateKey(item, dimension)
@@ -353,8 +362,11 @@ func aggregate(items []Counter, dimension string) []Counter {
 				counter.Client = item.Client
 			case "model":
 				counter.Model = item.Model
+			case "backend":
+				counter.Backend = item.Backend
 			case "endpoint":
 				counter.RouteGroup = item.RouteGroup
+				counter.Backend = item.Backend
 				counter.Endpoint = item.Endpoint
 			}
 			index[key] = counter
@@ -376,10 +388,12 @@ func aggregateKey(item Counter, dimension string) string {
 		return item.Client
 	case "model":
 		return item.Model
+	case "backend":
+		return item.Backend
 	case "endpoint":
-		return item.RouteGroup + "\x00" + item.Endpoint
+		return item.RouteGroup + "\x00" + item.Backend + "\x00" + item.Endpoint
 	default:
-		return item.Client + "\x00" + item.Model + "\x00" + item.RouteGroup + "\x00" + item.Endpoint
+		return item.Client + "\x00" + item.Model + "\x00" + item.RouteGroup + "\x00" + item.Backend + "\x00" + item.Endpoint
 	}
 }
 
@@ -515,6 +529,9 @@ func sortCounters(items []Counter) {
 		}
 		if items[i].RouteGroup != items[j].RouteGroup {
 			return items[i].RouteGroup < items[j].RouteGroup
+		}
+		if items[i].Backend != items[j].Backend {
+			return items[i].Backend < items[j].Backend
 		}
 		return items[i].Endpoint < items[j].Endpoint
 	})

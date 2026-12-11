@@ -1,24 +1,139 @@
 package router
 
 import (
+	"slices"
+	"sync"
 	"testing"
 
 	"modelrouter/internal/config"
 )
+
+func sharedConfig() *config.Config {
+	return &config.Config{
+		Models: map[string]config.ModelConfig{"small": {RouteGroup: "limited"}, "large": {RouteGroup: "regular"}},
+		RouteGroups: map[string]config.RouteGroupConfig{
+			"limited": {Strategy: config.StrategyFirstAvailable, Backends: []config.BackendRefConfig{{Backend: "shared", MaxConcurrency: 1}, {Backend: "backup"}}},
+			"regular": {Strategy: config.StrategyFirstAvailable, Backends: []config.BackendRefConfig{{Backend: "shared"}, {Backend: "backup"}}},
+		},
+		Backends: map[string]config.BackendConfig{
+			"shared": {MaxConcurrency: 2, Endpoints: []config.EndpointConfig{{Name: "one", MaxConcurrency: 1}, {Name: "two"}, {Name: "three"}}},
+			"backup": {Endpoints: []config.EndpointConfig{{Name: "one"}}},
+		},
+	}
+}
+
+func pick(t *testing.T, store *Store, model string) *Route {
+	t.Helper()
+	route, err := store.Get().Pick(model, "127.0.0.1")
+	if err != nil {
+		t.Fatal(err)
+	}
+	return route
+}
+
+func TestSharedCapsAcrossGroupsAndReload(t *testing.T) {
+	cfg := sharedConfig()
+	store := NewStore(cfg)
+	acquire := func(model, client, backend, name string) Candidate {
+		t.Helper()
+		for c := range pick(t, store, model).Candidates() {
+			if c.TryAcquire(client, 1) {
+				if c.Backend != backend || c.Name != name {
+					t.Fatalf("%s: got %s/%s, want %s/%s", model, c.Backend, c.Name, backend, name)
+				}
+				return c
+			}
+		}
+		t.Fatal("no capacity")
+		return Candidate{}
+	}
+	one := acquire("small", "a", "shared", "one")
+	store.Update(cfg)
+	fallback := acquire("small", "b", "backup", "one") // ref is full, but shared still has capacity
+	two := acquire("large", "b", "shared", "two")      // shared/one is full across groups
+	other := acquire("large", "c", "backup", "one")    // shared backend is full, including shared/three
+	if items := store.Get().ClientEndpointInflight("a"); len(items) != 1 || items[0].RouteGroup != "limited" || items[0].Backend != "shared" {
+		t.Fatalf("client status duplicated or leaked: %+v", items)
+	}
+	for _, h := range store.Get().Health() {
+		if h.Backend == "shared" && (h.BackendInflight != 2 || h.RefInflight != 1) {
+			t.Fatalf("incorrect shared/ref totals: %+v", h)
+		}
+	}
+	one.Release("a")
+	fallback.Release("b")
+	two.Release("b")
+	other.Release("c")
+	for _, h := range store.Get().Health() {
+		if h.Inflight != 0 || h.BackendInflight != 0 || h.RefInflight != 0 {
+			t.Fatalf("leaked capacity: %+v", h)
+		}
+	}
+}
+
+func TestConcurrentClientsCompeteAcrossGroups(t *testing.T) {
+	cfg := sharedConfig()
+	b := cfg.Backends["shared"]
+	b.MaxConcurrency = 0
+	b.Endpoints = []config.EndpointConfig{{Name: "shared-endpoint"}}
+	cfg.Backends["shared"] = b
+	store := NewStore(cfg)
+	var wg sync.WaitGroup
+	var granted [2]int
+	var mu sync.Mutex
+	for i := range 100 {
+		wg.Go(func() {
+			client := i % 2
+			c := pick(t, store, []string{"large", "small"}[(i/2)%2]).Endpoint
+			if c.TryAcquire([]string{"a", "b"}[client], 1) {
+				mu.Lock()
+				granted[client]++
+				mu.Unlock()
+			}
+		})
+	}
+	wg.Wait()
+	if granted != [2]int{1, 1} {
+		t.Fatalf("per-client grants = %v", granted)
+	}
+}
+
+func TestIndependentBalancerLevels(t *testing.T) {
+	cfg := sharedConfig()
+	g := cfg.RouteGroups["regular"]
+	g.Strategy = config.StrategyWeightedRoundRobin
+	g.Backends[0].Weight = 2
+	cfg.RouteGroups["regular"] = g
+	for name, b := range cfg.Backends {
+		b.Strategy = config.StrategyRoundRobin
+		b.Endpoints = []config.EndpointConfig{{Name: "one"}, {Name: "two"}}
+		cfg.Backends[name] = b
+	}
+	s := NewStore(cfg)
+	counts := map[[2]string]int{}
+	for range 6 {
+		c := pick(t, s, "large").Endpoint
+		counts[[2]string{c.Backend, c.Name}]++
+	}
+	for _, name := range []string{"one", "two"} {
+		if counts[[2]string{"shared", name}] != 2 || counts[[2]string{"backup", name}] != 1 {
+			t.Fatalf("hierarchical distribution = %v", counts)
+		}
+	}
+}
 
 func TestSnapshotPick(t *testing.T) {
 	store := NewStore(&config.Config{
 		Models: map[string]config.ModelConfig{
 			"demo": {RouteGroup: "group"},
 		},
-		RouteGroups: map[string]config.RouteGroupConfig{
-			"group": {
-				Strategy: config.StrategyRoundRobin,
-				Endpoints: []config.EndpointConfig{
-					{Name: "a", BaseURL: "http://a"},
-					{Name: "b", BaseURL: "http://b"},
-				},
+		RouteGroups: map[string]config.RouteGroupConfig{"group": {Strategy: config.StrategyFirstAvailable, Backends: []config.BackendRefConfig{{Backend: "pool"}}}},
+		Backends: map[string]config.BackendConfig{"pool": {Strategy: config.StrategyRoundRobin,
+			Endpoints: []config.EndpointConfig{
+				{Name: "a", BaseURL: "http://a"},
+				{Name: "b", BaseURL: "http://b"},
 			},
+		},
 		},
 	})
 
@@ -40,14 +155,13 @@ func TestIPHashStableForSameIP(t *testing.T) {
 		Models: map[string]config.ModelConfig{
 			"demo": {RouteGroup: "group"},
 		},
-		RouteGroups: map[string]config.RouteGroupConfig{
-			"group": {
-				Strategy: config.StrategyIPHash,
-				Endpoints: []config.EndpointConfig{
-					{Name: "a", BaseURL: "http://a"},
-					{Name: "b", BaseURL: "http://b"},
-				},
+		RouteGroups: map[string]config.RouteGroupConfig{"group": {Strategy: config.StrategyFirstAvailable, Backends: []config.BackendRefConfig{{Backend: "pool"}}}},
+		Backends: map[string]config.BackendConfig{"pool": {Strategy: config.StrategyIPHash,
+			Endpoints: []config.EndpointConfig{
+				{Name: "a", BaseURL: "http://a"},
+				{Name: "b", BaseURL: "http://b"},
 			},
+		},
 		},
 	})
 
@@ -69,14 +183,13 @@ func TestWeightedRoundRobinUsesEndpointWeights(t *testing.T) {
 		Models: map[string]config.ModelConfig{
 			"demo": {RouteGroup: "group"},
 		},
-		RouteGroups: map[string]config.RouteGroupConfig{
-			"group": {
-				Strategy: config.StrategyWeightedRoundRobin,
-				Endpoints: []config.EndpointConfig{
-					{Name: "a", BaseURL: "http://a", Weight: 2},
-					{Name: "b", BaseURL: "http://b", Weight: 1},
-				},
+		RouteGroups: map[string]config.RouteGroupConfig{"group": {Strategy: config.StrategyFirstAvailable, Backends: []config.BackendRefConfig{{Backend: "pool"}}}},
+		Backends: map[string]config.BackendConfig{"pool": {Strategy: config.StrategyWeightedRoundRobin,
+			Endpoints: []config.EndpointConfig{
+				{Name: "a", BaseURL: "http://a", Weight: 2},
+				{Name: "b", BaseURL: "http://b", Weight: 1},
 			},
+		},
 		},
 	})
 
@@ -99,14 +212,13 @@ func TestWeightedRoundRobinDeduplicatesFallbackCandidates(t *testing.T) {
 		Models: map[string]config.ModelConfig{
 			"demo": {RouteGroup: "group"},
 		},
-		RouteGroups: map[string]config.RouteGroupConfig{
-			"group": {
-				Strategy: config.StrategyWeightedRoundRobin,
-				Endpoints: []config.EndpointConfig{
-					{Name: "a", BaseURL: "http://a", Weight: 3},
-					{Name: "b", BaseURL: "http://b", Weight: 1},
-				},
+		RouteGroups: map[string]config.RouteGroupConfig{"group": {Strategy: config.StrategyFirstAvailable, Backends: []config.BackendRefConfig{{Backend: "pool"}}}},
+		Backends: map[string]config.BackendConfig{"pool": {Strategy: config.StrategyWeightedRoundRobin,
+			Endpoints: []config.EndpointConfig{
+				{Name: "a", BaseURL: "http://a", Weight: 3},
+				{Name: "b", BaseURL: "http://b", Weight: 1},
 			},
+		},
 		},
 	})
 
@@ -114,7 +226,7 @@ func TestWeightedRoundRobinDeduplicatesFallbackCandidates(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Pick() error = %v", err)
 	}
-	candidates := route.Candidates()
+	candidates := slices.Collect(route.Candidates())
 	if len(candidates) != 2 {
 		t.Fatalf("candidate count = %d, candidates = %+v", len(candidates), candidates)
 	}
@@ -128,15 +240,14 @@ func TestWeightedRandomReturnsAllCandidatesOnce(t *testing.T) {
 		Models: map[string]config.ModelConfig{
 			"demo": {RouteGroup: "group"},
 		},
-		RouteGroups: map[string]config.RouteGroupConfig{
-			"group": {
-				Strategy: config.StrategyWeightedRandom,
-				Endpoints: []config.EndpointConfig{
-					{Name: "a", BaseURL: "http://a", Weight: 2},
-					{Name: "b", BaseURL: "http://b", Weight: 1},
-					{Name: "c", BaseURL: "http://c", Weight: 1},
-				},
+		RouteGroups: map[string]config.RouteGroupConfig{"group": {Strategy: config.StrategyFirstAvailable, Backends: []config.BackendRefConfig{{Backend: "pool"}}}},
+		Backends: map[string]config.BackendConfig{"pool": {Strategy: config.StrategyWeightedRandom,
+			Endpoints: []config.EndpointConfig{
+				{Name: "a", BaseURL: "http://a", Weight: 2},
+				{Name: "b", BaseURL: "http://b", Weight: 1},
+				{Name: "c", BaseURL: "http://c", Weight: 1},
 			},
+		},
 		},
 	})
 
@@ -145,9 +256,9 @@ func TestWeightedRandomReturnsAllCandidatesOnce(t *testing.T) {
 		t.Fatalf("Pick() error = %v", err)
 	}
 	seen := map[string]bool{}
-	for _, endpoint := range route.Candidates() {
+	for endpoint := range route.Candidates() {
 		if seen[endpoint.Name] {
-			t.Fatalf("duplicate candidate %q in %+v", endpoint.Name, route.Candidates())
+			t.Fatalf("duplicate candidate %q in %+v", endpoint.Name, slices.Collect(route.Candidates()))
 		}
 		seen[endpoint.Name] = true
 	}
@@ -161,19 +272,19 @@ func TestPassiveHealthSkipsCoolingEndpoint(t *testing.T) {
 		Models: map[string]config.ModelConfig{
 			"demo": {RouteGroup: "group"},
 		},
-		RouteGroups: map[string]config.RouteGroupConfig{
-			"group": {
-				Strategy: config.StrategyFirstAvailable,
-				PassiveHealth: config.PassiveHealthConfig{
-					Enabled:          true,
-					FailureThreshold: 1,
-					CooldownSeconds:  60,
-				},
-				Endpoints: []config.EndpointConfig{
-					{Name: "a", BaseURL: "http://a"},
-					{Name: "b", BaseURL: "http://b"},
-				},
+		RouteGroups: map[string]config.RouteGroupConfig{"group": {Strategy: config.StrategyFirstAvailable, Backends: []config.BackendRefConfig{{Backend: "pool"}},
+			PassiveHealth: config.PassiveHealthConfig{
+				Enabled:          true,
+				FailureThreshold: 1,
+				CooldownSeconds:  60,
 			},
+		}},
+		Backends: map[string]config.BackendConfig{"pool": {Strategy: config.StrategyFirstAvailable,
+			Endpoints: []config.EndpointConfig{
+				{Name: "a", BaseURL: "http://a"},
+				{Name: "b", BaseURL: "http://b"},
+			},
+		},
 		},
 	})
 
@@ -185,7 +296,7 @@ func TestPassiveHealthSkipsCoolingEndpoint(t *testing.T) {
 		t.Fatalf("first endpoint = %s", first.Endpoint.Name)
 	}
 
-	first.MarkFailure("a", 502, nil)
+	first.Endpoint.MarkFailure(502, nil)
 
 	second, err := store.Get().Pick("demo", "127.0.0.1")
 	if err != nil {
@@ -201,18 +312,18 @@ func TestPassiveHealthReturnsErrorWhenAllEndpointsCooling(t *testing.T) {
 		Models: map[string]config.ModelConfig{
 			"demo": {RouteGroup: "group"},
 		},
-		RouteGroups: map[string]config.RouteGroupConfig{
-			"group": {
-				Strategy: config.StrategyFirstAvailable,
-				PassiveHealth: config.PassiveHealthConfig{
-					Enabled:          true,
-					FailureThreshold: 1,
-					CooldownSeconds:  60,
-				},
-				Endpoints: []config.EndpointConfig{
-					{Name: "a", BaseURL: "http://a"},
-				},
+		RouteGroups: map[string]config.RouteGroupConfig{"group": {Strategy: config.StrategyFirstAvailable, Backends: []config.BackendRefConfig{{Backend: "pool"}},
+			PassiveHealth: config.PassiveHealthConfig{
+				Enabled:          true,
+				FailureThreshold: 1,
+				CooldownSeconds:  60,
 			},
+		}},
+		Backends: map[string]config.BackendConfig{"pool": {Strategy: config.StrategyFirstAvailable,
+			Endpoints: []config.EndpointConfig{
+				{Name: "a", BaseURL: "http://a"},
+			},
+		},
 		},
 	})
 
@@ -220,7 +331,7 @@ func TestPassiveHealthReturnsErrorWhenAllEndpointsCooling(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Pick() error = %v", err)
 	}
-	route.MarkFailure("a", 502, nil)
+	route.Endpoint.MarkFailure(502, nil)
 
 	if _, err := store.Get().Pick("demo", "127.0.0.1"); err == nil {
 		t.Fatal("expected no available endpoint error")
@@ -232,13 +343,12 @@ func TestHealthIncludesRecentEndpointStatus(t *testing.T) {
 		Models: map[string]config.ModelConfig{
 			"demo": {RouteGroup: "group"},
 		},
-		RouteGroups: map[string]config.RouteGroupConfig{
-			"group": {
-				Strategy: config.StrategyFirstAvailable,
-				Endpoints: []config.EndpointConfig{
-					{Name: "a", BaseURL: "http://a"},
-				},
+		RouteGroups: map[string]config.RouteGroupConfig{"group": {Strategy: config.StrategyFirstAvailable, Backends: []config.BackendRefConfig{{Backend: "pool"}}}},
+		Backends: map[string]config.BackendConfig{"pool": {Strategy: config.StrategyFirstAvailable,
+			Endpoints: []config.EndpointConfig{
+				{Name: "a", BaseURL: "http://a"},
 			},
+		},
 		},
 	})
 
@@ -246,7 +356,7 @@ func TestHealthIncludesRecentEndpointStatus(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Pick() error = %v", err)
 	}
-	route.MarkFailure("a", 503, nil)
+	route.Endpoint.MarkFailure(503, nil)
 
 	health := store.Get().Health()
 	if len(health) != 1 {
@@ -259,7 +369,7 @@ func TestHealthIncludesRecentEndpointStatus(t *testing.T) {
 		t.Fatalf("health item missing recent error fields: %+v", health[0])
 	}
 
-	route.MarkSuccess("a", 200)
+	route.Endpoint.MarkSuccess(200)
 	health = store.Get().Health()
 	if health[0].LastStatusCode != 200 || health[0].LastSuccessUnix == 0 {
 		t.Fatalf("health item missing success fields: %+v", health[0])
@@ -271,13 +381,12 @@ func TestEndpointMaxConcurrency(t *testing.T) {
 		Models: map[string]config.ModelConfig{
 			"demo": {RouteGroup: "group"},
 		},
-		RouteGroups: map[string]config.RouteGroupConfig{
-			"group": {
-				Strategy: config.StrategyFirstAvailable,
-				Endpoints: []config.EndpointConfig{
-					{Name: "a", BaseURL: "http://a", MaxConcurrency: 1},
-				},
+		RouteGroups: map[string]config.RouteGroupConfig{"group": {Strategy: config.StrategyFirstAvailable, Backends: []config.BackendRefConfig{{Backend: "pool"}}}},
+		Backends: map[string]config.BackendConfig{"pool": {Strategy: config.StrategyFirstAvailable,
+			Endpoints: []config.EndpointConfig{
+				{Name: "a", BaseURL: "http://a", MaxConcurrency: 1},
 			},
+		},
 		},
 	})
 
@@ -285,17 +394,17 @@ func TestEndpointMaxConcurrency(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Pick() error = %v", err)
 	}
-	if !route.TryAcquire("a") {
+	if !route.Endpoint.TryAcquire("", 0) {
 		t.Fatal("first acquire failed")
 	}
-	if route.TryAcquire("a") {
+	if route.Endpoint.TryAcquire("", 0) {
 		t.Fatal("second acquire should be limited")
 	}
-	route.Release("a")
-	if !route.TryAcquire("a") {
+	route.Endpoint.Release("")
+	if !route.Endpoint.TryAcquire("", 0) {
 		t.Fatal("acquire after release failed")
 	}
-	route.Release("a")
+	route.Endpoint.Release("")
 }
 
 func TestEndpointMaxConcurrencyPerClient(t *testing.T) {
@@ -303,13 +412,12 @@ func TestEndpointMaxConcurrencyPerClient(t *testing.T) {
 		Models: map[string]config.ModelConfig{
 			"demo": {RouteGroup: "group"},
 		},
-		RouteGroups: map[string]config.RouteGroupConfig{
-			"group": {
-				Strategy: config.StrategyFirstAvailable,
-				Endpoints: []config.EndpointConfig{
-					{Name: "a", BaseURL: "http://a", MaxConcurrency: 3},
-				},
+		RouteGroups: map[string]config.RouteGroupConfig{"group": {Strategy: config.StrategyFirstAvailable, Backends: []config.BackendRefConfig{{Backend: "pool"}}}},
+		Backends: map[string]config.BackendConfig{"pool": {Strategy: config.StrategyFirstAvailable,
+			Endpoints: []config.EndpointConfig{
+				{Name: "a", BaseURL: "http://a", MaxConcurrency: 3},
 			},
+		},
 		},
 	})
 
@@ -318,45 +426,44 @@ func TestEndpointMaxConcurrencyPerClient(t *testing.T) {
 		t.Fatalf("Pick() error = %v", err)
 	}
 	for range 2 {
-		if !route.TryAcquireForClient("a", "client-a", 2) {
+		if !route.Endpoint.TryAcquire("client-a", 2) {
 			t.Fatal("client-a acquire failed")
 		}
 	}
-	if route.TryAcquireForClient("a", "client-a", 2) {
+	if route.Endpoint.TryAcquire("client-a", 2) {
 		t.Fatal("client-a should be limited")
 	}
-	if !route.TryAcquireForClient("a", "client-b", 2) {
+	if !route.Endpoint.TryAcquire("client-b", 2) {
 		t.Fatal("client-b should have its own quota")
 	}
-	if route.TryAcquireForClient("a", "client-b", 2) {
+	if route.Endpoint.TryAcquire("client-b", 2) {
 		t.Fatal("endpoint global limit should apply")
 	}
 
-	route.ReleaseForClient("a", "client-a", 2)
-	if !route.TryAcquireForClient("a", "client-b", 2) {
+	route.Endpoint.Release("client-a")
+	if !route.Endpoint.TryAcquire("client-b", 2) {
 		t.Fatal("client-b acquire after release failed")
 	}
 
-	route.ReleaseForClient("a", "client-a", 2)
+	route.Endpoint.Release("client-a")
 	for range 2 {
-		route.ReleaseForClient("a", "client-b", 2)
+		route.Endpoint.Release("client-b")
 	}
-	state := &route.group.endpointState[0]
-	if state.inflight != 0 || len(state.inflightByClient) != 0 {
+	state := &store.capacity
+	if len(state.endpoints) != 0 || len(state.clients) != 0 || len(state.paths) != 0 {
 		t.Fatalf("endpoint state was not released: %+v", state)
 	}
 }
 
 func TestEndpointMaxConcurrencyPerClientWithoutGlobalLimit(t *testing.T) {
 	store := NewStore(&config.Config{
-		Models: map[string]config.ModelConfig{"demo": {RouteGroup: "group"}},
-		RouteGroups: map[string]config.RouteGroupConfig{
-			"group": {
-				Strategy: config.StrategyFirstAvailable,
-				Endpoints: []config.EndpointConfig{
-					{Name: "a", BaseURL: "http://a"},
-				},
+		Models:      map[string]config.ModelConfig{"demo": {RouteGroup: "group"}},
+		RouteGroups: map[string]config.RouteGroupConfig{"group": {Strategy: config.StrategyFirstAvailable, Backends: []config.BackendRefConfig{{Backend: "pool"}}}},
+		Backends: map[string]config.BackendConfig{"pool": {Strategy: config.StrategyFirstAvailable,
+			Endpoints: []config.EndpointConfig{
+				{Name: "a", BaseURL: "http://a"},
 			},
+		},
 		},
 	})
 
@@ -364,18 +471,18 @@ func TestEndpointMaxConcurrencyPerClientWithoutGlobalLimit(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Pick() error = %v", err)
 	}
-	if !route.TryAcquireForClient("a", "client-a", 1) {
+	if !route.Endpoint.TryAcquire("client-a", 1) {
 		t.Fatal("first acquire failed")
 	}
-	if route.TryAcquireForClient("a", "client-a", 1) {
+	if route.Endpoint.TryAcquire("client-a", 1) {
 		t.Fatal("second acquire should be limited")
 	}
-	if !route.TryAcquireForClient("a", "client-b", 1) {
+	if !route.Endpoint.TryAcquire("client-b", 1) {
 		t.Fatal("client-b should have its own quota")
 	}
 
-	route.ReleaseForClient("a", "client-a", 1)
-	route.ReleaseForClient("a", "client-b", 1)
+	route.Endpoint.Release("client-a")
+	route.Endpoint.Release("client-b")
 }
 
 func TestClientEndpointInflight(t *testing.T) {
@@ -385,6 +492,10 @@ func TestClientEndpointInflight(t *testing.T) {
 			"demo-b": {RouteGroup: "group-b"},
 		},
 		RouteGroups: map[string]config.RouteGroupConfig{
+			"group-b": {Backends: []config.BackendRefConfig{{Backend: "group-b"}}},
+			"group-a": {Backends: []config.BackendRefConfig{{Backend: "group-a"}}},
+		},
+		Backends: map[string]config.BackendConfig{
 			"group-b": {
 				Strategy:  config.StrategyFirstAvailable,
 				Endpoints: []config.EndpointConfig{{Name: "second", BaseURL: "http://b"}},
@@ -401,7 +512,7 @@ func TestClientEndpointInflight(t *testing.T) {
 		if err != nil {
 			t.Fatalf("Pick(%q) error = %v", model, err)
 		}
-		if !route.TryAcquireForClient(route.Endpoint.Name, "client-a", 2) {
+		if !route.Endpoint.TryAcquire("client-a", 2) {
 			t.Fatalf("acquire %q failed", route.Endpoint.Name)
 		}
 	}

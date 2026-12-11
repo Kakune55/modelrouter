@@ -16,8 +16,7 @@ type clientIdentity struct {
 	Authenticated   bool
 }
 
-func (h *Handler) authenticate(r *http.Request) (clientIdentity, bool) {
-	cfg := h.store.Get().Config
+func authenticate(cfg *config.Config, r *http.Request) (clientIdentity, bool) {
 	if !cfg.Auth.Enabled {
 		return clientIdentity{Name: "anonymous", Authenticated: false}, true
 	}

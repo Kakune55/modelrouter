@@ -24,13 +24,13 @@ func (h *Handler) Models(w http.ResponseWriter, r *http.Request) {
 		writeOpenAIError(w, http.StatusMethodNotAllowed, "method not allowed", "method_not_allowed")
 		return
 	}
-	client, ok := h.authenticate(r)
+	cfg := h.store.Get().Config
+	client, ok := authenticate(cfg, r)
 	if !ok {
 		writeUnauthorized(w, "invalid or missing API key")
 		return
 	}
 
-	cfg := h.store.Get().Config
 	names := visibleModels(cfg, client)
 	sort.Strings(names)
 

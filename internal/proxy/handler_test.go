@@ -7,6 +7,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"path/filepath"
+	"reflect"
 	"strings"
 	"testing"
 	"time"
@@ -22,6 +23,86 @@ type recordingEventExporter struct {
 
 func (e *recordingEventExporter) Record(event metrics.Event) {
 	e.events = append(e.events, event)
+}
+
+func TestBackendFallbackRebuildsMergedRequest(t *testing.T) {
+	type object = map[string]any
+	type attempt struct {
+		path    string
+		payload object
+	}
+	seen := make(chan attempt, 3)
+	up := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var payload object
+		if err := json.NewDecoder(r.Body).Decode(&payload); err != nil {
+			t.Error(err)
+		}
+		seen <- attempt{r.URL.Path, payload}
+		if strings.HasPrefix(r.URL.Path, "/primary") {
+			w.Header().Set("Content-Type", "text/event-stream")
+			w.WriteHeader(503)
+		}
+		_, _ = w.Write([]byte(`{}`))
+	}))
+	defer up.Close()
+	primary := []config.EndpointConfig{{Name: "replica", BaseURL: up.URL + "/primary-1", RequestOverrides: object{"primary_only": true}}, {Name: "second", BaseURL: up.URL + "/primary-2"}}
+	backup := config.EndpointConfig{Name: "replica", BaseURL: up.URL + "/backup", Model: "actual", RequestDefaults: object{"options": object{"ep": true, "priority": "endpoint", "array": []any{"endpoint"}}}, RequestOverrides: object{"policy": object{"ep": true, "priority": "endpoint"}, "replace": nil}}
+	g := config.RouteGroupConfig{Strategy: config.StrategyFirstAvailable, PassiveHealth: config.PassiveHealthConfig{Enabled: true}, RequestDefaults: object{"options": object{"group": true, "priority": "group"}, "stream_options": object{"group": true}}, RequestOverrides: object{"policy": object{"group": true, "priority": "group"}, "replace": object{"group": true}}, Backends: []config.BackendRefConfig{
+		{Backend: "primary", RequestOverrides: object{"primary_ref": true}},
+		{Backend: "backup", RequestDefaults: object{"options": object{"priority": "ref", "ref": true}}, RequestOverrides: object{"policy": object{"priority": "ref", "ref": true, "array": []any{"ref"}}}},
+	}}
+	cfg := &config.Config{
+		Models:      map[string]config.ModelConfig{"demo": {RouteGroup: "g"}, "plain": {RouteGroup: "other"}},
+		RouteGroups: map[string]config.RouteGroupConfig{"g": g, "other": {Backends: []config.BackendRefConfig{{Backend: "backup"}}}},
+		Backends:    map[string]config.BackendConfig{"primary": {Endpoints: primary}, "backup": {Endpoints: []config.EndpointConfig{backup}}},
+		Features:    config.FeaturesConfig{AutoIncludeStreamUsage: true},
+	}
+	before, err := json.Marshal(cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	store := router.NewStore(cfg)
+	exporter := &recordingEventExporter{}
+	h := NewHandler(store, metrics.NewRecorder()).WithMetricsExporter(exporter)
+	defer h.Close()
+	req := httptest.NewRequest(http.MethodPost, "/v1/chat/completions", strings.NewReader(`{"model":"demo","stream":true,"options":{"client":true,"array":["client"]},"replace":{"client":true},"policy":{"client":true,"priority":"client","array":["client"]}}`))
+	w := httptest.NewRecorder()
+	h.ChatCompletions(w, req)
+	if w.Code != 200 || len(seen) != 3 {
+		t.Fatalf("status=%d attempts=%d", w.Code, len(seen))
+	}
+	first, second, last := <-seen, <-seen, <-seen
+	if first.path != "/primary-1/chat/completions" || second.path != "/primary-2/chat/completions" || last.path != "/backup/chat/completions" {
+		t.Fatalf("unexpected fallback order: %s, %s, %s", first.path, second.path, last.path)
+	}
+	if first.payload["primary_only"] != true || second.payload["primary_only"] != nil || second.payload["primary_ref"] != true {
+		t.Fatalf("replica overlay leaked: %v %v", first.payload, second.payload)
+	}
+	want := object{"model": "actual", "stream": true, "stream_options": object{"group": true, "include_usage": true}, "options": object{"ep": true, "group": true, "ref": true, "client": true, "priority": "ref", "array": []any{"client"}}, "policy": object{"ep": true, "group": true, "ref": true, "client": true, "priority": "ref", "array": []any{"ref"}}, "replace": object{"group": true}}
+	if !reflect.DeepEqual(last.payload, want) {
+		t.Fatalf("backup body = %#v, want %#v", last.payload, want)
+	}
+	w = httptest.NewRecorder()
+	h.ChatCompletions(w, httptest.NewRequest(http.MethodPost, "/v1/chat/completions", strings.NewReader(`{"model":"plain"}`)))
+	if w.Code != 200 || len(seen) != 1 {
+		t.Fatalf("plain model: status %d, attempts %d", w.Code, len(seen))
+	}
+	want = object{"model": "actual", "options": backup.RequestDefaults["options"], "policy": backup.RequestOverrides["policy"], "replace": nil}
+	if got := (<-seen).payload; !reflect.DeepEqual(got, want) {
+		t.Fatalf("group overlays leaked into plain model: got %#v want %#v", got, want)
+	}
+	after, _ := json.Marshal(cfg)
+	if string(before) != string(after) {
+		t.Fatal("request mutated the shared configuration")
+	}
+	if e := exporter.events[0]; e.Backend != "backup" || e.Endpoint != "replica" || e.RetryCount != 2 || e.UpstreamModel != "actual" {
+		t.Fatalf("misattributed event: %+v", e)
+	}
+	for _, item := range store.Get().Health() {
+		if item.Cooling != (item.Backend == "primary") || item.Inflight != 0 || item.BackendInflight != 0 || item.RefInflight != 0 {
+			t.Fatalf("incorrect status after fallback: %+v", item)
+		}
+	}
 }
 
 func TestChatCompletionsProxiesRequest(t *testing.T) {
@@ -53,21 +134,20 @@ func TestChatCompletionsProxiesRequest(t *testing.T) {
 		Models: map[string]config.ModelConfig{
 			"demo": {RouteGroup: "group"},
 		},
-		RouteGroups: map[string]config.RouteGroupConfig{
-			"group": {
-				Strategy: config.StrategyRoundRobin,
-				Endpoints: []config.EndpointConfig{
-					{
-						Name:    "upstream",
-						BaseURL: upstream.URL,
-						APIKey:  "upstream-key",
-						Headers: map[string]string{
-							"Authorization":      "Bearer custom-key",
-							"X-Provider-Project": "project-a",
-						},
+		RouteGroups: map[string]config.RouteGroupConfig{"group": {Strategy: config.StrategyFirstAvailable, Backends: []config.BackendRefConfig{{Backend: "pool"}}}},
+		Backends: map[string]config.BackendConfig{"pool": {Strategy: config.StrategyRoundRobin,
+			Endpoints: []config.EndpointConfig{
+				{
+					Name:    "upstream",
+					BaseURL: upstream.URL,
+					APIKey:  "upstream-key",
+					Headers: map[string]string{
+						"Authorization":      "Bearer custom-key",
+						"X-Provider-Project": "project-a",
 					},
 				},
 			},
+		},
 		},
 	})
 	recorder := metrics.NewRecorder()
@@ -135,20 +215,19 @@ func TestEmbeddingsProxiesRequest(t *testing.T) {
 		Models: map[string]config.ModelConfig{
 			"embedding-demo": {RouteGroup: "group"},
 		},
-		RouteGroups: map[string]config.RouteGroupConfig{
-			"group": {
-				Strategy: config.StrategyRoundRobin,
-				Endpoints: []config.EndpointConfig{
-					{
-						Name:    "upstream",
-						BaseURL: upstream.URL,
-						Model:   "upstream-embedding-model",
-						Headers: map[string]string{
-							"X-Provider-Project": "project-a",
-						},
+		RouteGroups: map[string]config.RouteGroupConfig{"group": {Strategy: config.StrategyFirstAvailable, Backends: []config.BackendRefConfig{{Backend: "pool"}}}},
+		Backends: map[string]config.BackendConfig{"pool": {Strategy: config.StrategyRoundRobin,
+			Endpoints: []config.EndpointConfig{
+				{
+					Name:    "upstream",
+					BaseURL: upstream.URL,
+					Model:   "upstream-embedding-model",
+					Headers: map[string]string{
+						"X-Provider-Project": "project-a",
 					},
 				},
 			},
+		},
 		},
 	})
 	recorder := metrics.NewRecorder()
@@ -184,13 +263,12 @@ func TestChatCompletionsRejectsMissingAPIKey(t *testing.T) {
 		Models: map[string]config.ModelConfig{
 			"demo": {RouteGroup: "group"},
 		},
-		RouteGroups: map[string]config.RouteGroupConfig{
-			"group": {
-				Strategy: config.StrategyRoundRobin,
-				Endpoints: []config.EndpointConfig{
-					{Name: "upstream", BaseURL: "http://127.0.0.1"},
-				},
+		RouteGroups: map[string]config.RouteGroupConfig{"group": {Strategy: config.StrategyFirstAvailable, Backends: []config.BackendRefConfig{{Backend: "pool"}}}},
+		Backends: map[string]config.BackendConfig{"pool": {Strategy: config.StrategyRoundRobin,
+			Endpoints: []config.EndpointConfig{
+				{Name: "upstream", BaseURL: "http://127.0.0.1"},
 			},
+		},
 		},
 	})
 	exporter := &recordingEventExporter{}
@@ -224,13 +302,12 @@ func TestChatCompletionsRejectsDisallowedModel(t *testing.T) {
 		Models: map[string]config.ModelConfig{
 			"blocked": {RouteGroup: "group"},
 		},
-		RouteGroups: map[string]config.RouteGroupConfig{
-			"group": {
-				Strategy: config.StrategyRoundRobin,
-				Endpoints: []config.EndpointConfig{
-					{Name: "upstream", BaseURL: "http://127.0.0.1"},
-				},
+		RouteGroups: map[string]config.RouteGroupConfig{"group": {Strategy: config.StrategyFirstAvailable, Backends: []config.BackendRefConfig{{Backend: "pool"}}}},
+		Backends: map[string]config.BackendConfig{"pool": {Strategy: config.StrategyRoundRobin,
+			Endpoints: []config.EndpointConfig{
+				{Name: "upstream", BaseURL: "http://127.0.0.1"},
 			},
+		},
 		},
 	})
 	exporter := &recordingEventExporter{}
@@ -277,13 +354,12 @@ func TestChatCompletionsRewritesUpstreamModel(t *testing.T) {
 				RouteGroup: "group",
 			},
 		},
-		RouteGroups: map[string]config.RouteGroupConfig{
-			"group": {
-				Strategy: config.StrategyRoundRobin,
-				Endpoints: []config.EndpointConfig{
-					{Name: "upstream", Model: "Provider/RealModel", BaseURL: upstream.URL},
-				},
+		RouteGroups: map[string]config.RouteGroupConfig{"group": {Strategy: config.StrategyFirstAvailable, Backends: []config.BackendRefConfig{{Backend: "pool"}}}},
+		Backends: map[string]config.BackendConfig{"pool": {Strategy: config.StrategyRoundRobin,
+			Endpoints: []config.EndpointConfig{
+				{Name: "upstream", Model: "Provider/RealModel", BaseURL: upstream.URL},
 			},
+		},
 		},
 	})
 	handler := NewHandler(store, metrics.NewRecorder())
@@ -336,26 +412,25 @@ func TestChatCompletionsAppliesEndpointRequestOverrides(t *testing.T) {
 				RouteGroup: "group",
 			},
 		},
-		RouteGroups: map[string]config.RouteGroupConfig{
-			"group": {
-				Strategy: config.StrategyRoundRobin,
-				Endpoints: []config.EndpointConfig{
-					{
-						Name:    "upstream",
-						Model:   "Provider/RealModel",
-						BaseURL: upstream.URL,
-						RequestOverrides: map[string]any{
-							"model":       "Ignored/OverrideModel",
-							"temperature": 0.7,
-							"top_p":       0.8,
-							"top_k":       20,
-							"chat_template_kwargs": map[string]any{
-								"enable_thinking": false,
-							},
+		RouteGroups: map[string]config.RouteGroupConfig{"group": {Strategy: config.StrategyFirstAvailable, Backends: []config.BackendRefConfig{{Backend: "pool"}}}},
+		Backends: map[string]config.BackendConfig{"pool": {Strategy: config.StrategyRoundRobin,
+			Endpoints: []config.EndpointConfig{
+				{
+					Name:    "upstream",
+					Model:   "Provider/RealModel",
+					BaseURL: upstream.URL,
+					RequestOverrides: map[string]any{
+						"model":       "Ignored/OverrideModel",
+						"temperature": 0.7,
+						"top_p":       0.8,
+						"top_k":       20,
+						"chat_template_kwargs": map[string]any{
+							"enable_thinking": false,
 						},
 					},
 				},
 			},
+		},
 		},
 	})
 	handler := NewHandler(store, metrics.NewRecorder())
@@ -408,29 +483,28 @@ func TestChatCompletionsAppliesEndpointRequestDefaults(t *testing.T) {
 				RouteGroup: "group",
 			},
 		},
-		RouteGroups: map[string]config.RouteGroupConfig{
-			"group": {
-				Strategy: config.StrategyRoundRobin,
-				Endpoints: []config.EndpointConfig{
-					{
-						Name:    "upstream",
-						Model:   "Provider/RealModel",
-						BaseURL: upstream.URL,
-						RequestDefaults: map[string]any{
-							"model":       "Ignored/DefaultModel",
-							"temperature": 0.7,
-							"top_p":       0.8,
-							"top_k":       10,
-							"chat_template_kwargs": map[string]any{
-								"enable_thinking": false,
-							},
+		RouteGroups: map[string]config.RouteGroupConfig{"group": {Strategy: config.StrategyFirstAvailable, Backends: []config.BackendRefConfig{{Backend: "pool"}}}},
+		Backends: map[string]config.BackendConfig{"pool": {Strategy: config.StrategyRoundRobin,
+			Endpoints: []config.EndpointConfig{
+				{
+					Name:    "upstream",
+					Model:   "Provider/RealModel",
+					BaseURL: upstream.URL,
+					RequestDefaults: map[string]any{
+						"model":       "Ignored/DefaultModel",
+						"temperature": 0.7,
+						"top_p":       0.8,
+						"top_k":       10,
+						"chat_template_kwargs": map[string]any{
+							"enable_thinking": false,
 						},
-						RequestOverrides: map[string]any{
-							"top_k": 20,
-						},
+					},
+					RequestOverrides: map[string]any{
+						"top_k": 20,
 					},
 				},
 			},
+		},
 		},
 	})
 	handler := NewHandler(store, metrics.NewRecorder())
@@ -473,13 +547,12 @@ func TestEndpointModelOverridesModelUpstreamModel(t *testing.T) {
 				UpstreamModel: "Model/Default",
 			},
 		},
-		RouteGroups: map[string]config.RouteGroupConfig{
-			"group": {
-				Strategy: config.StrategyRoundRobin,
-				Endpoints: []config.EndpointConfig{
-					{Name: "upstream", Model: "Endpoint/Model", BaseURL: upstream.URL},
-				},
+		RouteGroups: map[string]config.RouteGroupConfig{"group": {Strategy: config.StrategyFirstAvailable, Backends: []config.BackendRefConfig{{Backend: "pool"}}}},
+		Backends: map[string]config.BackendConfig{"pool": {Strategy: config.StrategyRoundRobin,
+			Endpoints: []config.EndpointConfig{
+				{Name: "upstream", Model: "Endpoint/Model", BaseURL: upstream.URL},
 			},
+		},
 		},
 	})
 	handler := NewHandler(store, metrics.NewRecorder())
@@ -514,14 +587,13 @@ func TestChatCompletionsSkipsEndpointAtMaxConcurrency(t *testing.T) {
 		Models: map[string]config.ModelConfig{
 			"demo": {RouteGroup: "group"},
 		},
-		RouteGroups: map[string]config.RouteGroupConfig{
-			"group": {
-				Strategy: config.StrategyFirstAvailable,
-				Endpoints: []config.EndpointConfig{
-					{Name: "first", BaseURL: first.URL, MaxConcurrency: 1},
-					{Name: "second", BaseURL: second.URL},
-				},
+		RouteGroups: map[string]config.RouteGroupConfig{"group": {Strategy: config.StrategyFirstAvailable, Backends: []config.BackendRefConfig{{Backend: "pool"}}}},
+		Backends: map[string]config.BackendConfig{"pool": {Strategy: config.StrategyFirstAvailable,
+			Endpoints: []config.EndpointConfig{
+				{Name: "first", BaseURL: first.URL, MaxConcurrency: 1},
+				{Name: "second", BaseURL: second.URL},
 			},
+		},
 		},
 	})
 
@@ -529,10 +601,10 @@ func TestChatCompletionsSkipsEndpointAtMaxConcurrency(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Pick() error = %v", err)
 	}
-	if !route.TryAcquire("first") {
+	if !route.Endpoint.TryAcquire("", 0) {
 		t.Fatal("failed to pre-acquire first endpoint")
 	}
-	defer route.Release("first")
+	defer route.Endpoint.Release("")
 
 	handler := NewHandler(store, metrics.NewRecorder())
 	req := httptest.NewRequest(http.MethodPost, "/v1/chat/completions", strings.NewReader(`{"model":"demo","messages":[]}`))
@@ -574,25 +646,24 @@ func TestChatCompletionsSkipsEndpointAtClientConcurrencyLimit(t *testing.T) {
 				RateLimit: config.RateLimitConfig{MaxConcurrencyPerEndpoint: 1},
 			},
 		},
-		Models: map[string]config.ModelConfig{"demo": {RouteGroup: "group"}},
-		RouteGroups: map[string]config.RouteGroupConfig{
-			"group": {
-				Strategy: config.StrategyFirstAvailable,
-				Endpoints: []config.EndpointConfig{
-					{Name: "first", BaseURL: first.URL},
-					{Name: "second", BaseURL: second.URL},
-				},
+		Models:      map[string]config.ModelConfig{"demo": {RouteGroup: "group"}},
+		RouteGroups: map[string]config.RouteGroupConfig{"group": {Strategy: config.StrategyFirstAvailable, Backends: []config.BackendRefConfig{{Backend: "pool"}}}},
+		Backends: map[string]config.BackendConfig{"pool": {Strategy: config.StrategyFirstAvailable,
+			Endpoints: []config.EndpointConfig{
+				{Name: "first", BaseURL: first.URL},
+				{Name: "second", BaseURL: second.URL},
 			},
+		},
 		},
 	})
 	route, err := store.Get().Pick("demo", "127.0.0.1")
 	if err != nil {
 		t.Fatalf("Pick() error = %v", err)
 	}
-	if !route.TryAcquireForClient("first", "client-a", 1) {
+	if !route.Endpoint.TryAcquire("client-a", 1) {
 		t.Fatal("failed to pre-acquire first endpoint")
 	}
-	defer route.ReleaseForClient("first", "client-a", 1)
+	defer route.Endpoint.Release("client-a")
 
 	handler := NewHandler(store, metrics.NewRecorder())
 	req := httptest.NewRequest(http.MethodPost, "/v1/chat/completions", strings.NewReader(`{"model":"demo","messages":[]}`))
@@ -621,26 +692,25 @@ func TestChatCompletionsReturnsRateLimitWhenAllClientEndpointQuotasAreFull(t *te
 				RateLimit: config.RateLimitConfig{MaxConcurrencyPerEndpoint: 1},
 			},
 		},
-		Models: map[string]config.ModelConfig{"demo": {RouteGroup: "group"}},
-		RouteGroups: map[string]config.RouteGroupConfig{
-			"group": {
-				Strategy: config.StrategyFirstAvailable,
-				Endpoints: []config.EndpointConfig{
-					{Name: "first", BaseURL: "http://127.0.0.1"},
-					{Name: "second", BaseURL: "http://127.0.0.1"},
-				},
+		Models:      map[string]config.ModelConfig{"demo": {RouteGroup: "group"}},
+		RouteGroups: map[string]config.RouteGroupConfig{"group": {Strategy: config.StrategyFirstAvailable, Backends: []config.BackendRefConfig{{Backend: "pool"}}}},
+		Backends: map[string]config.BackendConfig{"pool": {Strategy: config.StrategyFirstAvailable,
+			Endpoints: []config.EndpointConfig{
+				{Name: "first", BaseURL: "http://127.0.0.1"},
+				{Name: "second", BaseURL: "http://127.0.0.1"},
 			},
+		},
 		},
 	})
 	route, err := store.Get().Pick("demo", "127.0.0.1")
 	if err != nil {
 		t.Fatalf("Pick() error = %v", err)
 	}
-	for _, endpoint := range []string{"first", "second"} {
-		if !route.TryAcquireForClient(endpoint, "client-a", 1) {
-			t.Fatalf("failed to pre-acquire endpoint %s", endpoint)
+	for endpoint := range route.Candidates() {
+		if !endpoint.TryAcquire("client-a", 1) {
+			t.Fatalf("failed to pre-acquire endpoint %s", endpoint.Name)
 		}
-		defer route.ReleaseForClient(endpoint, "client-a", 1)
+		defer endpoint.Release("client-a")
 	}
 
 	exporter := &recordingEventExporter{}
@@ -671,12 +741,11 @@ func TestClientLimitStatusIncludesEndpointInflight(t *testing.T) {
 				RateLimit: config.RateLimitConfig{MaxConcurrencyPerEndpoint: 4},
 			},
 		},
-		Models: map[string]config.ModelConfig{"demo": {RouteGroup: "group"}},
-		RouteGroups: map[string]config.RouteGroupConfig{
-			"group": {
-				Strategy:  config.StrategyFirstAvailable,
-				Endpoints: []config.EndpointConfig{{Name: "first", BaseURL: "http://first"}},
-			},
+		Models:      map[string]config.ModelConfig{"demo": {RouteGroup: "group"}},
+		RouteGroups: map[string]config.RouteGroupConfig{"group": {Strategy: config.StrategyFirstAvailable, Backends: []config.BackendRefConfig{{Backend: "pool"}}}},
+		Backends: map[string]config.BackendConfig{"pool": {Strategy: config.StrategyFirstAvailable,
+			Endpoints: []config.EndpointConfig{{Name: "first", BaseURL: "http://first"}},
+		},
 		},
 	}
 	store := router.NewStore(cfg)
@@ -684,10 +753,10 @@ func TestClientLimitStatusIncludesEndpointInflight(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Pick() error = %v", err)
 	}
-	if !route.TryAcquireForClient("first", "client-a", 4) {
+	if !route.Endpoint.TryAcquire("client-a", 4) {
 		t.Fatal("failed to acquire endpoint")
 	}
-	defer route.ReleaseForClient("first", "client-a", 4)
+	defer route.Endpoint.Release("client-a")
 
 	items, ok := NewHandler(store, metrics.NewRecorder()).ClientLimitStatus().([]clientLimitStatus)
 	if !ok || len(items) != 1 {
@@ -704,26 +773,25 @@ func TestClientLimitStatusIncludesEndpointInflight(t *testing.T) {
 
 func TestChatCompletionsDoesNotInventEndpointWhenAllAreConcurrencyLimited(t *testing.T) {
 	store := router.NewStore(&config.Config{
-		Models: map[string]config.ModelConfig{"demo": {RouteGroup: "group"}},
-		RouteGroups: map[string]config.RouteGroupConfig{
-			"group": {
-				Strategy: config.StrategyFirstAvailable,
-				Endpoints: []config.EndpointConfig{
-					{Name: "first", BaseURL: "http://127.0.0.1", MaxConcurrency: 1},
-					{Name: "second", BaseURL: "http://127.0.0.1", MaxConcurrency: 1},
-				},
+		Models:      map[string]config.ModelConfig{"demo": {RouteGroup: "group"}},
+		RouteGroups: map[string]config.RouteGroupConfig{"group": {Strategy: config.StrategyFirstAvailable, Backends: []config.BackendRefConfig{{Backend: "pool"}}}},
+		Backends: map[string]config.BackendConfig{"pool": {Strategy: config.StrategyFirstAvailable,
+			Endpoints: []config.EndpointConfig{
+				{Name: "first", BaseURL: "http://127.0.0.1", MaxConcurrency: 1},
+				{Name: "second", BaseURL: "http://127.0.0.1", MaxConcurrency: 1},
 			},
+		},
 		},
 	})
 	route, err := store.Get().Pick("demo", "127.0.0.1")
 	if err != nil {
 		t.Fatalf("Pick() error = %v", err)
 	}
-	for _, endpoint := range []string{"first", "second"} {
-		if !route.TryAcquire(endpoint) {
-			t.Fatalf("failed to pre-acquire endpoint %s", endpoint)
+	for endpoint := range route.Candidates() {
+		if !endpoint.TryAcquire("", 0) {
+			t.Fatalf("failed to pre-acquire endpoint %s", endpoint.Name)
 		}
-		defer route.Release(endpoint)
+		defer endpoint.Release("")
 	}
 
 	exporter := &recordingEventExporter{}
@@ -749,15 +817,14 @@ func TestChatCompletionsAttributesTransportFailureToLastAttempt(t *testing.T) {
 	second.Close()
 
 	store := router.NewStore(&config.Config{
-		Models: map[string]config.ModelConfig{"demo": {RouteGroup: "group"}},
-		RouteGroups: map[string]config.RouteGroupConfig{
-			"group": {
-				Strategy: config.StrategyFirstAvailable,
-				Endpoints: []config.EndpointConfig{
-					{Name: "first", BaseURL: firstURL},
-					{Name: "second", BaseURL: secondURL},
-				},
+		Models:      map[string]config.ModelConfig{"demo": {RouteGroup: "group"}},
+		RouteGroups: map[string]config.RouteGroupConfig{"group": {Strategy: config.StrategyFirstAvailable, Backends: []config.BackendRefConfig{{Backend: "pool"}}}},
+		Backends: map[string]config.BackendConfig{"pool": {Strategy: config.StrategyFirstAvailable,
+			Endpoints: []config.EndpointConfig{
+				{Name: "first", BaseURL: firstURL},
+				{Name: "second", BaseURL: secondURL},
 			},
+		},
 		},
 	})
 	exporter := &recordingEventExporter{}
@@ -806,14 +873,13 @@ func TestChatCompletionsFallsBackOnBufferedUpstreamFailure(t *testing.T) {
 		Models: map[string]config.ModelConfig{
 			"demo": {RouteGroup: "group"},
 		},
-		RouteGroups: map[string]config.RouteGroupConfig{
-			"group": {
-				Strategy: config.StrategyFirstAvailable,
-				Endpoints: []config.EndpointConfig{
-					{Name: "first", BaseURL: first.URL},
-					{Name: "second", BaseURL: second.URL},
-				},
+		RouteGroups: map[string]config.RouteGroupConfig{"group": {Strategy: config.StrategyFirstAvailable, Backends: []config.BackendRefConfig{{Backend: "pool"}}}},
+		Backends: map[string]config.BackendConfig{"pool": {Strategy: config.StrategyFirstAvailable,
+			Endpoints: []config.EndpointConfig{
+				{Name: "first", BaseURL: first.URL},
+				{Name: "second", BaseURL: second.URL},
 			},
+		},
 		},
 	})
 	exporter := &recordingEventExporter{}
@@ -845,11 +911,11 @@ func TestChatCompletionsFallsBackOnBufferedUpstreamFailure(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Pick() error = %v", err)
 	}
-	for _, endpoint := range []string{"first", "second"} {
-		if !route.TryAcquireForClient(endpoint, "client-a", 1) {
-			t.Fatalf("endpoint %s quota was not released", endpoint)
+	for endpoint := range route.Candidates() {
+		if !endpoint.TryAcquire("client-a", 1) {
+			t.Fatalf("endpoint %s quota was not released", endpoint.Name)
 		}
-		route.ReleaseForClient(endpoint, "client-a", 1)
+		endpoint.Release("client-a")
 	}
 }
 
@@ -875,14 +941,13 @@ func TestChatCompletionsFallsBackWhenUpstreamResponseBodyTooLarge(t *testing.T) 
 		Models: map[string]config.ModelConfig{
 			"demo": {RouteGroup: "group"},
 		},
-		RouteGroups: map[string]config.RouteGroupConfig{
-			"group": {
-				Strategy: config.StrategyFirstAvailable,
-				Endpoints: []config.EndpointConfig{
-					{Name: "first", BaseURL: first.URL},
-					{Name: "second", BaseURL: second.URL},
-				},
+		RouteGroups: map[string]config.RouteGroupConfig{"group": {Strategy: config.StrategyFirstAvailable, Backends: []config.BackendRefConfig{{Backend: "pool"}}}},
+		Backends: map[string]config.BackendConfig{"pool": {Strategy: config.StrategyFirstAvailable,
+			Endpoints: []config.EndpointConfig{
+				{Name: "first", BaseURL: first.URL},
+				{Name: "second", BaseURL: second.URL},
 			},
+		},
 		},
 	})
 	handler := NewHandler(store, metrics.NewRecorder())
@@ -916,13 +981,12 @@ func TestChatCompletionsWritesUsageLogWhenEnabled(t *testing.T) {
 		Models: map[string]config.ModelConfig{
 			"demo": {RouteGroup: "group"},
 		},
-		RouteGroups: map[string]config.RouteGroupConfig{
-			"group": {
-				Strategy: config.StrategyRoundRobin,
-				Endpoints: []config.EndpointConfig{
-					{Name: "upstream", BaseURL: upstream.URL},
-				},
+		RouteGroups: map[string]config.RouteGroupConfig{"group": {Strategy: config.StrategyFirstAvailable, Backends: []config.BackendRefConfig{{Backend: "pool"}}}},
+		Backends: map[string]config.BackendConfig{"pool": {Strategy: config.StrategyRoundRobin,
+			Endpoints: []config.EndpointConfig{
+				{Name: "upstream", BaseURL: upstream.URL},
 			},
+		},
 		},
 	})
 	handler := NewHandler(store, metrics.NewRecorder())
@@ -971,13 +1035,12 @@ func TestChatCompletionsCapturesStreamingUsage(t *testing.T) {
 		Models: map[string]config.ModelConfig{
 			"demo": {RouteGroup: "group"},
 		},
-		RouteGroups: map[string]config.RouteGroupConfig{
-			"group": {
-				Strategy: config.StrategyRoundRobin,
-				Endpoints: []config.EndpointConfig{
-					{Name: "upstream", BaseURL: upstream.URL},
-				},
+		RouteGroups: map[string]config.RouteGroupConfig{"group": {Strategy: config.StrategyFirstAvailable, Backends: []config.BackendRefConfig{{Backend: "pool"}}}},
+		Backends: map[string]config.BackendConfig{"pool": {Strategy: config.StrategyRoundRobin,
+			Endpoints: []config.EndpointConfig{
+				{Name: "upstream", BaseURL: upstream.URL},
 			},
+		},
 		},
 	})
 	recorder := metrics.NewRecorder()
@@ -1088,13 +1151,12 @@ func TestChatCompletionsRejectsUnknownModel(t *testing.T) {
 		Models: map[string]config.ModelConfig{
 			"demo": {RouteGroup: "group"},
 		},
-		RouteGroups: map[string]config.RouteGroupConfig{
-			"group": {
-				Strategy: config.StrategyRoundRobin,
-				Endpoints: []config.EndpointConfig{
-					{Name: "upstream", BaseURL: "http://127.0.0.1"},
-				},
+		RouteGroups: map[string]config.RouteGroupConfig{"group": {Strategy: config.StrategyFirstAvailable, Backends: []config.BackendRefConfig{{Backend: "pool"}}}},
+		Backends: map[string]config.BackendConfig{"pool": {Strategy: config.StrategyRoundRobin,
+			Endpoints: []config.EndpointConfig{
+				{Name: "upstream", BaseURL: "http://127.0.0.1"},
 			},
+		},
 		},
 	})
 	handler := NewHandler(store, metrics.NewRecorder())
@@ -1115,13 +1177,12 @@ func TestModelsListsConfiguredModels(t *testing.T) {
 			"z-model": {RouteGroup: "group"},
 			"a-model": {RouteGroup: "group"},
 		},
-		RouteGroups: map[string]config.RouteGroupConfig{
-			"group": {
-				Strategy: config.StrategyRoundRobin,
-				Endpoints: []config.EndpointConfig{
-					{Name: "upstream", BaseURL: "http://127.0.0.1"},
-				},
+		RouteGroups: map[string]config.RouteGroupConfig{"group": {Strategy: config.StrategyFirstAvailable, Backends: []config.BackendRefConfig{{Backend: "pool"}}}},
+		Backends: map[string]config.BackendConfig{"pool": {Strategy: config.StrategyRoundRobin,
+			Endpoints: []config.EndpointConfig{
+				{Name: "upstream", BaseURL: "http://127.0.0.1"},
 			},
+		},
 		},
 	})
 	handler := NewHandler(store, metrics.NewRecorder())
@@ -1165,13 +1226,12 @@ func TestModelsFiltersByAPIKey(t *testing.T) {
 			"z-model": {RouteGroup: "group"},
 			"a-model": {RouteGroup: "group"},
 		},
-		RouteGroups: map[string]config.RouteGroupConfig{
-			"group": {
-				Strategy: config.StrategyRoundRobin,
-				Endpoints: []config.EndpointConfig{
-					{Name: "upstream", BaseURL: "http://127.0.0.1"},
-				},
+		RouteGroups: map[string]config.RouteGroupConfig{"group": {Strategy: config.StrategyFirstAvailable, Backends: []config.BackendRefConfig{{Backend: "pool"}}}},
+		Backends: map[string]config.BackendConfig{"pool": {Strategy: config.StrategyRoundRobin,
+			Endpoints: []config.EndpointConfig{
+				{Name: "upstream", BaseURL: "http://127.0.0.1"},
 			},
+		},
 		},
 	})
 	handler := NewHandler(store, metrics.NewRecorder())
@@ -1209,13 +1269,12 @@ func TestModelsRejectsInvalidAPIKey(t *testing.T) {
 		Models: map[string]config.ModelConfig{
 			"demo": {RouteGroup: "group"},
 		},
-		RouteGroups: map[string]config.RouteGroupConfig{
-			"group": {
-				Strategy: config.StrategyRoundRobin,
-				Endpoints: []config.EndpointConfig{
-					{Name: "upstream", BaseURL: "http://127.0.0.1"},
-				},
+		RouteGroups: map[string]config.RouteGroupConfig{"group": {Strategy: config.StrategyFirstAvailable, Backends: []config.BackendRefConfig{{Backend: "pool"}}}},
+		Backends: map[string]config.BackendConfig{"pool": {Strategy: config.StrategyRoundRobin,
+			Endpoints: []config.EndpointConfig{
+				{Name: "upstream", BaseURL: "http://127.0.0.1"},
 			},
+		},
 		},
 	})
 	handler := NewHandler(store, metrics.NewRecorder())
@@ -1246,13 +1305,12 @@ func TestModelsExcludesBlockedModels(t *testing.T) {
 			"allowed-model": {RouteGroup: "group"},
 			"blocked-model": {RouteGroup: "group"},
 		},
-		RouteGroups: map[string]config.RouteGroupConfig{
-			"group": {
-				Strategy: config.StrategyRoundRobin,
-				Endpoints: []config.EndpointConfig{
-					{Name: "upstream", BaseURL: "http://127.0.0.1"},
-				},
+		RouteGroups: map[string]config.RouteGroupConfig{"group": {Strategy: config.StrategyFirstAvailable, Backends: []config.BackendRefConfig{{Backend: "pool"}}}},
+		Backends: map[string]config.BackendConfig{"pool": {Strategy: config.StrategyRoundRobin,
+			Endpoints: []config.EndpointConfig{
+				{Name: "upstream", BaseURL: "http://127.0.0.1"},
 			},
+		},
 		},
 	})
 	handler := NewHandler(store, metrics.NewRecorder())
@@ -1298,13 +1356,12 @@ func TestModelsSupportsAccessPatterns(t *testing.T) {
 			"deepseek-r10":    {RouteGroup: "group"},
 			"unmatched-model": {RouteGroup: "group"},
 		},
-		RouteGroups: map[string]config.RouteGroupConfig{
-			"group": {
-				Strategy: config.StrategyRoundRobin,
-				Endpoints: []config.EndpointConfig{
-					{Name: "upstream", BaseURL: "http://127.0.0.1"},
-				},
+		RouteGroups: map[string]config.RouteGroupConfig{"group": {Strategy: config.StrategyFirstAvailable, Backends: []config.BackendRefConfig{{Backend: "pool"}}}},
+		Backends: map[string]config.BackendConfig{"pool": {Strategy: config.StrategyRoundRobin,
+			Endpoints: []config.EndpointConfig{
+				{Name: "upstream", BaseURL: "http://127.0.0.1"},
 			},
+		},
 		},
 	})
 	handler := NewHandler(store, metrics.NewRecorder())

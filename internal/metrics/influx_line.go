@@ -22,14 +22,15 @@ var influxTagEscaper = strings.NewReplacer(
 // EncodeInfluxLine 将已完成的代理请求转换为确定性的 InfluxDB 行协议数据点。
 // 完成时间由调用方传入，确保重试时可以复用同一个数据点标识。
 func EncodeInfluxLine(ev Event, staticTags map[string]string, completedAt time.Time) (string, error) {
-	tags := make(map[string]string, len(staticTags)+8)
+	tags := make(map[string]string, len(staticTags)+9)
 	maps.Copy(tags, staticTags)
 	setInfluxTag(tags, "client", ev.Client)
 	setInfluxTag(tags, "api_endpoint", ev.APIEndpoint)
 	setInfluxTag(tags, "requested_model", ev.Model)
 	setInfluxTag(tags, "model", ev.UpstreamModel)
 	setInfluxTag(tags, "route_group", ev.RouteGroup)
-	setInfluxTag(tags, "backend", ev.Endpoint)
+	setInfluxTag(tags, "backend", ev.Backend)
+	setInfluxTag(tags, "endpoint", ev.Endpoint)
 	tags["status_code"] = strconv.Itoa(ev.StatusCode)
 	tags["stream"] = strconv.FormatBool(ev.Streaming)
 

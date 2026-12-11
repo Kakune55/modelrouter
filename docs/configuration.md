@@ -10,6 +10,7 @@ go run ./cmd/modelrouter -addr :8080 -config config.json
 
 - `-addr`：HTTP 监听地址，默认 `:8080`。
 - `-config`：配置文件路径，默认 `config.json`。
+- `-check`：只校验配置并退出。例如 `go run ./cmd/modelrouter -check -config config.example.json`，不启动服务或连接上游。
 
 ## HTTP
 
@@ -28,28 +29,35 @@ go run ./cmd/modelrouter -addr :8080 -config config.json
 - `timeout_seconds`：已废弃的总超时字段，仅用于兼容旧配置；`total_timeout_seconds` 大于 `0` 时以后者为准。
 - `max_response_body_bytes`：非流式上游响应体最大缓冲大小。小于等于 `0` 时默认 `67108864` 字节，即 `64MB`。
 
-## 模型与路由组
+## 四层路由
 
-`models` 定义对外暴露的模型名，`route_groups` 定义对应的上游组：
+`models` 是客户端看到的名字，`route_groups` 决定用哪些后端和优先级，`backends` 定义可共享的容量池，每个后端的 `endpoints` 配置实际的上游连接。下面的两个公开模型共用同一个推理后端，但只有业务模型允许回退到备用供应商：
 
 ```json
 {
   "models": {
-    "public-model-name": {
-      "route_group": "public-model-route-group"
-    }
+    "biz": {"route_group": "biz-mix"},
+    "qwen": {"route_group": "qwen-only"}
   },
   "route_groups": {
-    "public-model-route-group": {
+    "biz-mix": {
       "strategy": "first_available",
-      "endpoints": [
-        {
-          "name": "primary-upstream",
-          "model": "provider-a/model-id",
-          "base_url": "http://primary-upstream.example.com/v1",
-          "api_key": "replace-with-primary-api-key"
-        }
+      "backends": [
+        {"backend": "workstation", "max_concurrency": 16},
+        {"backend": "cloud"}
       ]
+    },
+    "qwen-only": {
+      "strategy": "first_available", "backends": [{"backend": "workstation"}]
+    }
+  },
+  "backends": {
+    "workstation": {
+      "max_concurrency": 32,
+      "endpoints": [{"name": "gpu-1", "model": "Qwen/Qwen4-35B-A3B-FP8", "base_url": "http://workstation.example/v1"}]
+    },
+    "cloud": {
+      "endpoints": [{"name": "provider-api", "model": "deepseek-v4-flash", "base_url": "https://provider.example/v1"}]
     }
   }
 }
@@ -61,7 +69,22 @@ go run ./cmd/modelrouter -addr :8080 -config config.json
 endpoint.model > model.upstream_model > 请求里的公开 model 名
 ```
 
-推荐把上游模型名配置在 `endpoints[].model`。同一个 route group 接入不同供应商时，各 endpoint 往往使用不同的模型 ID。
+推荐把上游模型名配置在 `backends.*.endpoints[].model`。容量按**后端名**共享，不按 URL 自动去重；要共享同一份算力，必须引用同一个后端。上例中的 16 是 biz 对 workstation 的占用上限，不是预留配额，也不是 biz 整组的上限。
+
+**旧配置迁移：** 将原 `route_groups.*.endpoints` 的地址、模型、凭据、请求头归入顶层 `backends`。属于同一容量池的接入点放到同一个后端，业务特有的参数移到路由组或组内引用，再用有序的 `route_groups.*.backends` 列表恢复原主备关系。最后分别设置后端总并发和组内引用上限，不要直接把所有旧上限相加。
+
+### 参数合并
+
+实际接入点、路由组和组内后端引用都可以设置 `request_defaults` 和 `request_overrides`。对于普通请求字段，优先级从低到高是：
+
+```text
+接入点 defaults → 路由组 defaults → 引用 defaults → 客户端请求
+               → 接入点 overrides → 路由组 overrides → 引用 overrides
+```
+
+对象按键递归合并；数组和标量整体替换，不隐式拼接。例如，在 biz 对 workstation 的引用上设置 `request_overrides.chat_template_kwargs.enable_thinking=false`，不会影响直连 qwen 的请求，也不会发送给备用 cloud。若希望备用也使用某个设置，应放在 biz 路由组上。
+
+`model` 是路由字段，由最终选中的接入点和模型映射决定，不用请求覆盖项改写。若启用了 `features.auto_include_stream_usage`，流式聊天请求还会在合并后设置 `stream_options.include_usage=true`。
 
 ### Endpoint 配置
 
@@ -70,8 +93,7 @@ endpoint.model > model.upstream_model > 请求里的公开 model 名
 - `base_url`：OpenAI 兼容上游地址，例如 `http://host:port/v1`。
 - `api_key`：请求上游时使用的 API key。
 - `headers`：发往上游的固定请求头，适合供应商项目 ID、组织 ID 等参数。
-- `request_defaults`：补充请求 JSON 顶层字段，仅在客户端没有传入该字段时生效。
-- `request_overrides`：强制覆盖请求 JSON 顶层字段。
+- `request_defaults`、`request_overrides`：此接入点的请求默认值和覆盖项，见上方合并顺序。
 - `max_concurrency`：endpoint 最大并发数，小于等于 `0` 表示不限制。
 - `weight`：加权路由策略下的流量权重，小于等于 `0` 时按 `1` 处理。
 
@@ -105,6 +127,8 @@ endpoint.model > model.upstream_model > 请求里的公开 model 名
 
 ## 路由策略
 
+路由组的 `strategy` 对后端引用排序；每个后端自己的 `strategy` 对内部接入点排序（省略时为 `first_available`）。下列策略在两层中均可使用，`weight` 分别取自引用和接入点。优先尝试选中后端内的接入点，再尝试下一个后端。
+
 - `round_robin`：轮询选择 endpoint。
 - `random`：随机选择 endpoint。
 - `weighted_round_robin`：按 `weight` 做平滑加权轮询。
@@ -130,7 +154,7 @@ modelrouter 不会主动请求上游做健康检查，因此不会额外消耗 t
 }
 ```
 
-网络错误、请求超时、连接失败以及上游返回 `429` 或 `5xx` 都会记为失败。连续失败达到 `failure_threshold` 后，endpoint 进入冷却；冷却期间路由会跳过它。
+网络错误、请求超时、连接失败以及上游返回 `429` 或 `5xx` 都会记为失败。健康策略属于路由组：连续失败达到 `failure_threshold` 后，该组会在冷却期间跳过这个接入点。其他组对同一接入点的健康判断独立，但共享的并发上限不会因此改变。
 
 ## 客户端鉴权与访问组
 
@@ -194,11 +218,16 @@ deepseek-r?
 
 `GET /v1/models` 只返回当前 token 可以访问的模型。Admin API 使用独立的 Admin token。
 
-## Endpoint 并发限制
+## 共享并发限制
 
-请求转发前会同时检查 endpoint 全局并发和当前客户端在该 endpoint 上的并发。任一限制已满时，会尝试同一 route group 的下一个候选；全部候选都已满时返回 `429 rate_limit_exceeded`。
+| 配置 | 计数范围 |
+| --- | --- |
+| `route_groups.*.backends[].max_concurrency` | 一个路由组占用某后端的请求数 |
+| `backends.*.max_concurrency` | 所有组对同一后端的总占用，横跨全部接入点 |
+| `backends.*.endpoints[].max_concurrency` | 某后端内一个实际接入点的总占用 |
+| `access_groups.*.rate_limit.max_concurrency_per_endpoint` | 单个客户端对同一实际接入点的占用 |
 
-`endpoints[].max_concurrency` 控制 endpoint 全局并发，`access_groups.*.rate_limit.max_concurrency_per_endpoint` 控制每个客户端在单个 endpoint 上的并发。两者互不替代，可以同时启用。配合 `first_available` 时，主 endpoint 达到当前客户端的限制后，新请求会回退到后续 endpoint。
+省略或设为 `0` 表示不限制。请求必须同时满足适用的所有上限。一个接入点满了可以尝试同一后端的其他接入点；后端或引用额度耗尽时，只能尝试别的后端。所有候选都因并发满载无法接单时，返回 `429 rate_limit_exceeded`。
 
 该限制只在当前进程内生效。多实例部署时，每个实例分别维护自己的并发计数。
 
@@ -246,7 +275,7 @@ InfluxDB 2 使用 `/api/v2/write` 端点：
 - `org`、`bucket`：InfluxDB 2 必填。
 - `database`：InfluxDB 3 必填。
 - `token`：写入 token，启用时必填；通过 Admin API 读取配置时会被脱敏。
-- `tags`：附加到每个数据点的静态 tag，例如 `instance`、`environment`。内建的 `client`、`api_endpoint`、`requested_model`、`model`、`route_group`、`backend`、`status_code`、`stream` 优先。
+- `tags`：附加到每个数据点的静态 tag，例如 `instance`、`environment`。内建的 `client`、`api_endpoint`、`requested_model`、`model`、`route_group`、`backend`、`endpoint`、`status_code`、`stream` 优先。
 - `batch_size`：每批最大数据点数，省略或设为 `0` 时默认 `100`。
 - `flush_interval_seconds`：未达到批量大小时的刷新间隔，省略或设为 `0` 时默认 `1` 秒。
 - `queue_size`：进程内最多待处理数据点数，省略或设为 `0` 时默认 `4096`。

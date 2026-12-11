@@ -45,6 +45,27 @@ func TestQueryRecordsMissingDir(t *testing.T) {
 	}
 }
 
+func TestBackendFilterAndBreakdown(t *testing.T) {
+	cfg := config.UsageLogConfig{Dir: t.TempDir()}
+	writeTestRecords(t, cfg.Dir, "usage-2026-04-29.jsonl", []Record{
+		{Backend: "a", Endpoint: "shared"}, {Backend: "b", Endpoint: "shared"}, {Backend: "b", Endpoint: "other"},
+	})
+	rows, err := QueryRecords(cfg, Query{Backend: "b", Endpoint: "shared", Limit: 10})
+	if err != nil || rows.Total != 1 || len(rows.Items) != 1 || rows.Items[0].Backend != "b" || rows.Items[0].Endpoint != "shared" {
+		t.Fatalf("filtered result = %+v, err = %v", rows, err)
+	}
+	stats, err := AggregateRecords(cfg, Query{}, "hour", 10)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if bs := stats.Breakdown.Backends; len(bs) != 2 || bs[0].Name != "b" || bs[0].Summary.Requests != 2 {
+		t.Fatalf("backend breakdown = %+v", bs)
+	}
+	if eps := stats.Breakdown.Endpoints; len(eps) != 3 || eps[0].Name != "shared" || eps[0].Backend != "a" || eps[2].Name != "shared" || eps[2].Backend != "b" {
+		t.Fatalf("endpoint breakdown = %+v", eps)
+	}
+}
+
 func TestAggregateRecords(t *testing.T) {
 	dir := t.TempDir()
 	writeTestRecords(t, dir, "usage-2026-04-29.jsonl", []Record{

@@ -20,6 +20,7 @@ func TestRecordWritesJSONL(t *testing.T) {
 		Client:             "client-a",
 		Model:              "model-a",
 		RouteGroup:         "group",
+		Backend:            "backend-a",
 		Endpoint:           "endpoint",
 		StatusCode:         200,
 		Duration:           2 * time.Second,
@@ -53,6 +54,9 @@ func TestRecordWritesJSONL(t *testing.T) {
 	}
 	if record.Client != "client-a" || record.TotalTokens != 30 || !record.Success {
 		t.Fatalf("record = %+v", record)
+	}
+	if record.Backend != "backend-a" || record.Endpoint != "endpoint" {
+		t.Fatalf("lost routing identity: %+v", record)
 	}
 	if record.EndToEndTokenRate != 10 || record.GenerationTokenRate != 20 {
 		t.Fatalf("rates = %+v", record)

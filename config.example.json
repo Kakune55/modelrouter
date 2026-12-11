@@ -62,7 +62,8 @@
   "access_groups": {
     "default-access": {
       "allowed_models": [
-        "public-model-name"
+        "public-model-name",
+        "public-model-precise"
       ],
       "blocked_models": [
         "disabled-model-name"
@@ -77,6 +78,9 @@
   "models": {
     "public-model-name": {
       "route_group": "public-model-route-group"
+    },
+    "public-model-precise": {
+      "route_group": "precise-route-group"
     }
   },
   "route_groups": {
@@ -87,6 +91,25 @@
         "failure_threshold": 2,
         "cooldown_seconds": 30
       },
+      "request_defaults": {"temperature": 0.7},
+      "backends": [
+        {"backend": "shared-primary", "max_concurrency": 12},
+        {"backend": "backup", "request_defaults": {"top_p": 0.9}}
+      ]
+    },
+    "precise-route-group": {
+      "strategy": "first_available",
+      "request_overrides": {"temperature": 0.1},
+      "backends": [
+        {"backend": "shared-primary", "request_overrides": {"top_k": 5}},
+        {"backend": "backup"}
+      ]
+    }
+  },
+  "backends": {
+    "shared-primary": {
+      "strategy": "round_robin",
+      "max_concurrency": 20,
       "endpoints": [
         {
           "name": "primary-upstream",
@@ -108,6 +131,17 @@
           },
           "max_concurrency": 16
         },
+        {
+          "name": "primary-replica",
+          "model": "provider-a/model-id",
+          "base_url": "http://replica-upstream.example.com/v1",
+          "api_key": "replace-with-replica-api-key",
+          "max_concurrency": 16
+        }
+      ]
+    },
+    "backup": {
+      "endpoints": [
         {
           "name": "backup-upstream",
           "model": "provider-b/model-id",

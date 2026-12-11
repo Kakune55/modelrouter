@@ -432,7 +432,7 @@
           "Admin"
         ],
         "summary": "List route groups",
-        "description": "Requires config:read or admin:read. Upstream API keys are redacted.",
+        "description": "Requires config:read or admin:read. Returns named backend references.",
         "operationId": "listAdminRouteGroups",
         "security": [
           {
@@ -473,7 +473,7 @@
           "Admin"
         ],
         "summary": "Get route group",
-        "description": "Requires config:read or admin:read. Upstream API keys are redacted.",
+        "description": "Requires config:read or admin:read. Returns named backend references.",
         "operationId": "getAdminRouteGroup",
         "security": [
           {
@@ -507,7 +507,7 @@
           "Admin"
         ],
         "summary": "Create or replace route group",
-        "description": "Requires config:write or admin:write. Endpoints are managed as part of the route group.",
+        "description": "Requires config:write or admin:write. Referenced backends must exist.",
         "operationId": "upsertAdminRouteGroup",
         "security": [
           {
@@ -1054,7 +1054,7 @@
           "Admin"
         ],
         "summary": "Get detailed metrics",
-        "description": "Requires metrics:read or admin:read. Returns per client/model/route_group/endpoint counters.",
+        "description": "Requires metrics:read or admin:read. Returns per client/model/route_group/backend/endpoint counters.",
         "operationId": "getAdminMetrics",
         "security": [
           {
@@ -1070,6 +1070,9 @@
           },
           {
             "$ref": "#/components/parameters/RouteGroupFilter"
+          },
+          {
+            "$ref": "#/components/parameters/BackendFilter"
           },
           {
             "$ref": "#/components/parameters/EndpointFilter"
@@ -1157,6 +1160,9 @@
             "$ref": "#/components/parameters/RouteGroupFilter"
           },
           {
+            "$ref": "#/components/parameters/BackendFilter"
+          },
+          {
             "$ref": "#/components/parameters/EndpointFilter"
           },
           {
@@ -1200,6 +1206,9 @@
           },
           {
             "$ref": "#/components/parameters/RouteGroupFilter"
+          },
+          {
+            "$ref": "#/components/parameters/BackendFilter"
           },
           {
             "$ref": "#/components/parameters/EndpointFilter"
@@ -1247,6 +1256,9 @@
             "$ref": "#/components/parameters/RouteGroupFilter"
           },
           {
+            "$ref": "#/components/parameters/BackendFilter"
+          },
+          {
             "$ref": "#/components/parameters/EndpointFilter"
           },
           {
@@ -1290,6 +1302,9 @@
           },
           {
             "$ref": "#/components/parameters/RouteGroupFilter"
+          },
+          {
+            "$ref": "#/components/parameters/BackendFilter"
           },
           {
             "$ref": "#/components/parameters/EndpointFilter"
@@ -1340,6 +1355,9 @@
           },
           {
             "$ref": "#/components/parameters/RouteGroupFilter"
+          },
+          {
+            "$ref": "#/components/parameters/BackendFilter"
           },
           {
             "$ref": "#/components/parameters/EndpointFilter"
@@ -1401,6 +1419,9 @@
             "$ref": "#/components/parameters/RouteGroupFilter"
           },
           {
+            "$ref": "#/components/parameters/BackendFilter"
+          },
+          {
             "$ref": "#/components/parameters/EndpointFilter"
           },
           {
@@ -1449,6 +1470,9 @@
           },
           {
             "$ref": "#/components/parameters/RouteGroupFilter"
+          },
+          {
+            "$ref": "#/components/parameters/BackendFilter"
           },
           {
             "$ref": "#/components/parameters/EndpointFilter"
@@ -1537,6 +1561,198 @@
                 }
               }
             }
+          }
+        }
+      }
+    },
+    "/admin/backends": {
+      "get": {
+        "tags": [
+          "Admin"
+        ],
+        "summary": "List backends",
+        "description": "Requires config:read or admin:read. Upstream API keys are redacted.",
+        "operationId": "listAdminBackends",
+        "security": [
+          {
+            "AdminBearerAuth": []
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Backends keyed by backend name.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "additionalProperties": {
+                    "$ref": "#/components/schemas/BackendConfig"
+                  }
+                }
+              }
+            }
+          },
+          "401": {
+            "$ref": "#/components/responses/AdminUnauthorized"
+          },
+          "403": {
+            "$ref": "#/components/responses/AdminForbidden"
+          }
+        }
+      }
+    },
+    "/admin/backends/{name}": {
+      "parameters": [
+        {
+          "$ref": "#/components/parameters/ResourceName"
+        }
+      ],
+      "get": {
+        "tags": [
+          "Admin"
+        ],
+        "summary": "Get backend",
+        "description": "Requires config:read or admin:read. Upstream API keys are redacted.",
+        "operationId": "getAdminBackend",
+        "security": [
+          {
+            "AdminBearerAuth": []
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Backend configuration.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/BackendConfig"
+                }
+              }
+            }
+          },
+          "401": {
+            "$ref": "#/components/responses/AdminUnauthorized"
+          },
+          "403": {
+            "$ref": "#/components/responses/AdminForbidden"
+          },
+          "404": {
+            "$ref": "#/components/responses/AdminError"
+          }
+        }
+      },
+      "put": {
+        "tags": [
+          "Admin"
+        ],
+        "summary": "Create or replace backend",
+        "description": "Requires config:write or admin:write. Endpoints are managed as part of the backend.",
+        "operationId": "upsertAdminBackend",
+        "security": [
+          {
+            "AdminBearerAuth": []
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/BackendConfig"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "$ref": "#/components/responses/AdminStatus"
+          },
+          "400": {
+            "$ref": "#/components/responses/AdminError"
+          },
+          "401": {
+            "$ref": "#/components/responses/AdminUnauthorized"
+          },
+          "403": {
+            "$ref": "#/components/responses/AdminForbidden"
+          }
+        }
+      },
+      "delete": {
+        "tags": [
+          "Admin"
+        ],
+        "summary": "Delete backend",
+        "description": "Requires config:write or admin:write. Deletion fails if any route group references this backend.",
+        "operationId": "deleteAdminBackend",
+        "security": [
+          {
+            "AdminBearerAuth": []
+          }
+        ],
+        "responses": {
+          "200": {
+            "$ref": "#/components/responses/AdminStatus"
+          },
+          "400": {
+            "$ref": "#/components/responses/AdminError"
+          },
+          "401": {
+            "$ref": "#/components/responses/AdminUnauthorized"
+          },
+          "403": {
+            "$ref": "#/components/responses/AdminForbidden"
+          },
+          "404": {
+            "$ref": "#/components/responses/AdminError"
+          }
+        }
+      }
+    },
+    "/admin/metrics/backends": {
+      "get": {
+        "tags": [
+          "Admin"
+        ],
+        "summary": "Get metrics grouped by backend",
+        "operationId": "getAdminMetricsBackends",
+        "security": [
+          {
+            "AdminBearerAuth": []
+          }
+        ],
+        "parameters": [
+          {
+            "$ref": "#/components/parameters/ClientFilter"
+          },
+          {
+            "$ref": "#/components/parameters/ModelFilter"
+          },
+          {
+            "$ref": "#/components/parameters/RouteGroupFilter"
+          },
+          {
+            "$ref": "#/components/parameters/BackendFilter"
+          },
+          {
+            "$ref": "#/components/parameters/EndpointFilter"
+          },
+          {
+            "$ref": "#/components/parameters/Limit"
+          },
+          {
+            "$ref": "#/components/parameters/Offset"
+          }
+        ],
+        "responses": {
+          "200": {
+            "$ref": "#/components/responses/MetricCounterPage"
+          },
+          "401": {
+            "$ref": "#/components/responses/AdminUnauthorized"
+          },
+          "403": {
+            "$ref": "#/components/responses/AdminForbidden"
           }
         }
       }
@@ -1663,6 +1879,14 @@
           "type": "string"
         },
         "description": "Resource name. URL-encode names that contain special characters."
+      },
+      "BackendFilter": {
+        "name": "backend",
+        "in": "query",
+        "schema": {
+          "type": "string"
+        },
+        "description": "Filter by backend name."
       }
     },
     "responses": {
@@ -1904,7 +2128,8 @@
         "type": "object",
         "required": [
           "models",
-          "route_groups"
+          "route_groups",
+          "backends"
         ],
         "properties": {
           "http": {
@@ -1941,6 +2166,12 @@
             "type": "object",
             "additionalProperties": {
               "$ref": "#/components/schemas/RouteGroupConfig"
+            }
+          },
+          "backends": {
+            "type": "object",
+            "additionalProperties": {
+              "$ref": "#/components/schemas/BackendConfig"
             }
           }
         }
@@ -2304,27 +2535,98 @@
       },
       "RouteGroupConfig": {
         "type": "object",
+        "not": {
+          "required": [
+            "endpoints"
+          ]
+        },
         "required": [
           "strategy",
-          "endpoints"
+          "backends"
         ],
         "properties": {
           "strategy": {
-            "type": "string",
-            "enum": [
-              "round_robin",
-              "random",
-              "weighted_round_robin",
-              "weighted_random",
-              "ip_hash",
-              "first_available"
-            ]
+            "$ref": "#/components/schemas/RoutingStrategy"
           },
           "passive_health": {
             "$ref": "#/components/schemas/PassiveHealthConfig"
           },
+          "backends": {
+            "type": "array",
+            "minItems": 1,
+            "items": {
+              "$ref": "#/components/schemas/BackendRefConfig"
+            }
+          },
+          "request_defaults": {
+            "$ref": "#/components/schemas/RequestFields"
+          },
+          "request_overrides": {
+            "$ref": "#/components/schemas/RequestFields"
+          }
+        }
+      },
+      "RoutingStrategy": {
+        "type": "string",
+        "enum": [
+          "round_robin",
+          "random",
+          "weighted_round_robin",
+          "weighted_random",
+          "ip_hash",
+          "first_available"
+        ]
+      },
+      "RequestFields": {
+        "type": "object",
+        "additionalProperties": true,
+        "description": "Objects merge recursively; arrays and scalars replace. Precedence, lowest first: endpoint, group and reference defaults; client body; endpoint, group and reference overrides. Model selection is controlled separately."
+      },
+      "BackendRefConfig": {
+        "type": "object",
+        "required": [
+          "backend"
+        ],
+        "properties": {
+          "backend": {
+            "type": "string",
+            "description": "Name in the top-level backends map."
+          },
+          "weight": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "max_concurrency": {
+            "type": "integer",
+            "minimum": 0,
+            "description": "Concurrency limit for this group-to-backend reference; 0 means unlimited."
+          },
+          "request_defaults": {
+            "$ref": "#/components/schemas/RequestFields"
+          },
+          "request_overrides": {
+            "$ref": "#/components/schemas/RequestFields"
+          }
+        }
+      },
+      "BackendConfig": {
+        "type": "object",
+        "required": [
+          "endpoints"
+        ],
+        "properties": {
+          "strategy": {
+            "$ref": "#/components/schemas/RoutingStrategy",
+            "default": "first_available"
+          },
+          "max_concurrency": {
+            "type": "integer",
+            "minimum": 0,
+            "description": "Shared concurrency limit across all references and endpoints; 0 means unlimited."
+          },
           "endpoints": {
             "type": "array",
+            "minItems": 1,
             "items": {
               "$ref": "#/components/schemas/EndpointConfig"
             }
@@ -2365,7 +2667,7 @@
           },
           "api_key": {
             "type": "string",
-            "description": "Upstream API key. Redacted as ******** in GET /admin/config."
+            "description": "Upstream API key. Nonempty values are returned as ******** by config and backend reads."
           },
           "headers": {
             "type": "object",
@@ -2375,14 +2677,10 @@
             "description": "Fixed request headers sent to this upstream endpoint. If both headers.Authorization and api_key are set, api_key controls Authorization."
           },
           "request_defaults": {
-            "type": "object",
-            "additionalProperties": true,
-            "description": "Top-level JSON request body fields added before forwarding to this upstream endpoint only when the client omitted them."
+            "$ref": "#/components/schemas/RequestFields"
           },
           "request_overrides": {
-            "type": "object",
-            "additionalProperties": true,
-            "description": "Top-level JSON request body fields forced before forwarding to this upstream endpoint. Model selection is still controlled by model/upstream_model mapping."
+            "$ref": "#/components/schemas/RequestFields"
           },
           "weight": {
             "type": "integer",
@@ -2688,6 +2986,12 @@
             "items": {
               "$ref": "#/components/schemas/UsageBreakdownItem"
             }
+          },
+          "backends": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/UsageBreakdownItem"
+            }
           }
         }
       },
@@ -2699,6 +3003,10 @@
           },
           "summary": {
             "$ref": "#/components/schemas/UsageAggregate"
+          },
+          "backend": {
+            "type": "string",
+            "description": "Backend name for endpoint breakdown rows."
           }
         }
       },
@@ -2730,6 +3038,9 @@
                 "type": "string"
               },
               "endpoint": {
+                "type": "string"
+              },
+              "backend": {
                 "type": "string"
               }
             }
@@ -2766,6 +3077,9 @@
                   "to": {
                     "type": "integer",
                     "format": "int64"
+                  },
+                  "backend": {
+                    "type": "string"
                   }
                 }
               }
@@ -2896,6 +3210,9 @@
                   "type": "integer",
                   "format": "int64"
                 }
+              },
+              "backend": {
+                "type": "string"
               }
             }
           }
@@ -2959,6 +3276,9 @@
           },
           "error": {
             "type": "string"
+          },
+          "backend": {
+            "type": "string"
           }
         }
       },
@@ -2980,7 +3300,20 @@
       },
       "EndpointHealth": {
         "type": "object",
+        "description": "One row per route group, backend and endpoint. Endpoint and backend inflight counts are shared across references; ref_inflight is specific to the group/backend reference.",
         "properties": {
+          "backend_inflight": {
+            "type": "integer"
+          },
+          "backend_max_concurrency": {
+            "type": "integer"
+          },
+          "ref_inflight": {
+            "type": "integer"
+          },
+          "ref_max_concurrency": {
+            "type": "integer"
+          },
           "route_group": {
             "type": "string"
           },
@@ -3026,6 +3359,9 @@
           },
           "inflight": {
             "type": "integer"
+          },
+          "backend": {
+            "type": "string"
           }
         }
       },
@@ -3076,6 +3412,9 @@
           },
           "inflight": {
             "type": "integer"
+          },
+          "backend": {
+            "type": "string"
           }
         }
       }

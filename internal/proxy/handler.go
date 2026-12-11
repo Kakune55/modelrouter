@@ -95,7 +95,7 @@ func (h *Handler) proxyOpenAI(w http.ResponseWriter, r *http.Request, upstreamPa
 		writeOpenAIError(w, http.StatusMethodNotAllowed, "method not allowed", "method_not_allowed")
 		return
 	}
-	client, ok := h.authenticate(r)
+	client, ok := authenticate(snap.Config, r)
 	if !ok {
 		event.StatusCode = http.StatusUnauthorized
 		writeUnauthorized(w, "invalid or missing API key")
@@ -154,10 +154,11 @@ func (h *Handler) proxyOpenAI(w http.ResponseWriter, r *http.Request, upstreamPa
 	status, usage, bytesOut, endpoint, responseStats, err := h.forwardWithFallback(w, r, body, snap.Config.IdleTimeout(), snap.Config.TotalTimeout(), snap.Config.MaxResponseBodyBytes(), features, route, client.Name, limit.MaxConcurrencyPerEndpoint, upstreamPath, requestStarted)
 	upstreamModelName := ""
 	if endpoint.Name != "" {
-		upstreamModelName = upstreamModel(route, endpoint)
+		upstreamModelName = upstreamModel(route, endpoint.EndpointConfig)
 	}
 	event.UpstreamModel = upstreamModelName
 	event.Endpoint = endpoint.Name
+	event.Backend = endpoint.Backend
 	event.StatusCode = status
 	event.UpstreamDuration = responseStats.UpstreamDuration
 	event.BytesOut = bytesOut
@@ -202,37 +203,37 @@ type upstreamResponse struct {
 	Stats      responseStats
 }
 
-func (h *Handler) forwardWithFallback(w http.ResponseWriter, r *http.Request, body []byte, idleTimeout, totalTimeout time.Duration, maxResponseBodyBytes int64, features config.FeaturesConfig, route *router.Route, clientName string, maxConcurrencyPerEndpoint int, upstreamPath string, requestStarted time.Time) (int, usageInfo, int64, config.EndpointConfig, responseStats, error) {
+func (h *Handler) forwardWithFallback(w http.ResponseWriter, r *http.Request, body []byte, idleTimeout, totalTimeout time.Duration, maxResponseBodyBytes int64, features config.FeaturesConfig, route *router.Route, clientName string, maxConcurrencyPerEndpoint int, upstreamPath string, requestStarted time.Time) (int, usageInfo, int64, router.Candidate, responseStats, error) {
 	endpoints := route.Candidates()
 	var lastErr error
 	var lastResponse *upstreamResponse
-	var lastAttemptedEndpoint config.EndpointConfig
-	var lastResponseEndpoint config.EndpointConfig
+	var lastAttemptedEndpoint router.Candidate
+	var lastResponseEndpoint router.Candidate
 	var upstreamDuration time.Duration
 	attempts := 0
 	limited := false
-	for _, endpoint := range endpoints {
-		if !route.TryAcquireForClient(endpoint.Name, clientName, maxConcurrencyPerEndpoint) {
+	for endpoint := range endpoints {
+		if !endpoint.TryAcquire(clientName, maxConcurrencyPerEndpoint) {
 			limited = true
 			continue
 		}
-		upstreamBody, err := prepareUpstreamBody(body, upstreamModel(route, endpoint), endpoint.RequestDefaults, endpoint.RequestOverrides, features)
+		upstreamBody, err := prepareUpstreamBody(body, upstreamModel(route, endpoint.EndpointConfig), endpoint, features)
 		if err != nil {
-			route.ReleaseForClient(endpoint.Name, clientName, maxConcurrencyPerEndpoint)
+			endpoint.Release(clientName)
 			return http.StatusBadRequest, usageInfo{}, 0, endpoint, responseStats{}, err
 		}
 		lastAttemptedEndpoint = endpoint
 		attemptStarted := time.Now()
 		attempts++
-		resp, err := h.forward(w, r, upstreamBody, idleTimeout, totalTimeout, maxResponseBodyBytes, endpoint, upstreamPath, requestStarted)
+		resp, err := h.forward(w, r, upstreamBody, idleTimeout, totalTimeout, maxResponseBodyBytes, endpoint.EndpointConfig, upstreamPath, requestStarted)
 		upstreamDuration += time.Since(attemptStarted)
-		route.ReleaseForClient(endpoint.Name, clientName, maxConcurrencyPerEndpoint)
+		endpoint.Release(clientName)
 		if err != nil {
 			statusCode := 0
 			if resp != nil {
 				statusCode = resp.StatusCode
 			}
-			route.MarkFailure(endpoint.Name, statusCode, err)
+			endpoint.MarkFailure(statusCode, err)
 			if resp != nil && resp.Stats.ResponseStarted {
 				resp.Stats.UpstreamDuration = upstreamDuration
 				resp.Stats.Attempts = attempts
@@ -242,7 +243,7 @@ func (h *Handler) forwardWithFallback(w http.ResponseWriter, r *http.Request, bo
 			continue
 		}
 		if endpointFailureStatus(resp.StatusCode) {
-			route.MarkFailure(endpoint.Name, resp.StatusCode, nil)
+			endpoint.MarkFailure(resp.StatusCode, nil)
 			if resp.Stats.ResponseStarted {
 				resp.Stats.UpstreamDuration = upstreamDuration
 				resp.Stats.Attempts = attempts
@@ -252,7 +253,7 @@ func (h *Handler) forwardWithFallback(w http.ResponseWriter, r *http.Request, bo
 			lastResponseEndpoint = endpoint
 			continue
 		} else {
-			route.MarkSuccess(endpoint.Name, resp.StatusCode)
+			endpoint.MarkSuccess(resp.StatusCode)
 		}
 		if !resp.Stats.ResponseStarted {
 			bytesOut, err := writeBufferedResponse(w, resp)
@@ -276,7 +277,7 @@ func (h *Handler) forwardWithFallback(w http.ResponseWriter, r *http.Request, bo
 	}
 	if lastErr == nil {
 		if limited {
-			return http.StatusTooManyRequests, usageInfo{}, 0, config.EndpointConfig{}, responseStats{}, errEndpointConcurrencyLimited
+			return http.StatusTooManyRequests, usageInfo{}, 0, router.Candidate{}, responseStats{}, errEndpointConcurrencyLimited
 		}
 		lastErr = errors.New("no upstream endpoint available")
 	}
@@ -338,7 +339,8 @@ func (h *Handler) forward(w http.ResponseWriter, r *http.Request, body []byte, i
 	idle.Activity()
 	resp.Body = idle.Wrap(resp.Body)
 
-	if isStreamResponse(resp.Header) {
+	// A retryable status is known before committing any SSE headers or bytes.
+	if isStreamResponse(resp.Header) && !endpointFailureStatus(resp.StatusCode) {
 		copyResponseHeaders(w.Header(), resp.Header)
 		w.WriteHeader(resp.StatusCode)
 		n, stats, err := copyStreaming(w, resp.Body, requestStarted)
@@ -401,25 +403,17 @@ func readModel(body []byte) (string, error) {
 	return req.Model, nil
 }
 
-func prepareUpstreamBody(body []byte, upstreamModel string, requestDefaults map[string]any, requestOverrides map[string]any, features config.FeaturesConfig) ([]byte, error) {
-	var req map[string]any
-	if err := json.Unmarshal(body, &req); err != nil {
+func prepareUpstreamBody(body []byte, upstreamModel string, candidate router.Candidate, features config.FeaturesConfig) ([]byte, error) {
+	var client map[string]any
+	dec := json.NewDecoder(bytes.NewReader(body))
+	dec.UseNumber()
+	if err := dec.Decode(&client); err != nil {
 		return nil, errors.New("request body must be valid JSON")
 	}
-	for key, value := range requestDefaults {
-		if strings.TrimSpace(key) == "" {
-			continue
-		}
-		if _, exists := req[key]; !exists {
-			req[key] = value
-		}
-	}
-	for key, value := range requestOverrides {
-		if strings.TrimSpace(key) == "" {
-			continue
-		}
-		req[key] = value
-	}
+	gd, gover := candidate.GroupParams()
+	rd, ro := candidate.RefParams()
+	req := map[string]any{}
+	mergeObjects(req, candidate.RequestDefaults, gd, rd, client, candidate.RequestOverrides, gover, ro)
 	if strings.TrimSpace(upstreamModel) != "" {
 		req["model"] = upstreamModel
 	}
@@ -436,6 +430,25 @@ func prepareUpstreamBody(body []byte, upstreamModel string, requestDefaults map[
 		return nil, err
 	}
 	return rewritten, nil
+}
+
+// Only merge into request-owned objects. Arrays (like scalars and null) are
+// replaced as a whole and never modified, including by feature processing.
+func mergeObjects(dst map[string]any, layers ...map[string]any) {
+	for _, layer := range layers {
+		for key, v := range layer {
+			if object, ok := v.(map[string]any); ok {
+				child, _ := dst[key].(map[string]any)
+				if child == nil {
+					child = map[string]any{}
+					dst[key] = child
+				}
+				mergeObjects(child, object)
+			} else {
+				dst[key] = v
+			}
+		}
+	}
 }
 
 func requestIsStreaming(req map[string]any) bool {

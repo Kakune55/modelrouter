@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
+	"slices"
 	"testing"
 )
 
@@ -31,6 +32,31 @@ func TestHandlerServesDocument(t *testing.T) {
 	}
 	if doc.OpenAPI != "3.1.0" {
 		t.Fatalf("openapi = %s", doc.OpenAPI)
+	}
+	for _, path := range []string{"/admin/backends", "/admin/backends/{name}", "/admin/metrics/backends"} {
+		if doc.Paths[path] == nil {
+			t.Errorf("missing path %s", path)
+		}
+	}
+	for schema, required := range map[string][]string{
+		"Config": {"backends", "models", "route_groups"}, "RouteGroupConfig": {"strategy", "backends"},
+		"BackendConfig": {"endpoints"}, "BackendRefConfig": {"backend"},
+	} {
+		var s struct {
+			Required   []string
+			Properties map[string]json.RawMessage
+		}
+		if err := json.Unmarshal(doc.Components.Schemas[schema], &s); err != nil {
+			t.Fatal(err)
+		}
+		for _, field := range required {
+			if s.Properties[field] == nil || !slices.Contains(s.Required, field) {
+				t.Errorf("%s: missing required field %s", schema, field)
+			}
+		}
+		if schema == "RouteGroupConfig" && s.Properties["endpoints"] != nil {
+			t.Error("route groups must not own endpoints")
+		}
 	}
 	for _, schema := range []string{"InfluxDBConfig", "InfluxDBExporterStatus", "ClientKeyIssueRequest", "ClientKeyIssueResponse"} {
 		if _, ok := doc.Components.Schemas[schema]; !ok {

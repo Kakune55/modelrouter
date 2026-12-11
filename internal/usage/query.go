@@ -15,6 +15,7 @@ type Query struct {
 	Client     string
 	Model      string
 	RouteGroup string
+	Backend    string
 	Endpoint   string
 	FromUnix   int64
 	ToUnix     int64
@@ -66,12 +67,18 @@ type Bucket struct {
 type Breakdown struct {
 	Clients   []BreakdownItem `json:"clients"`
 	Models    []BreakdownItem `json:"models"`
+	Backends  []BreakdownItem `json:"backends"`
 	Endpoints []BreakdownItem `json:"endpoints"`
 }
 
 type BreakdownItem struct {
 	Name    string    `json:"name"`
+	Backend string    `json:"backend,omitempty"`
 	Summary Aggregate `json:"summary"`
+}
+
+type breakdownKey struct {
+	name, backend string
 }
 
 func QueryRecords(cfg config.UsageLogConfig, query Query) (QueryResult, error) {
@@ -112,9 +119,10 @@ func AggregateRecords(cfg config.UsageLogConfig, query Query, interval string, t
 		Interval: normalizedInterval,
 	}
 	buckets := map[int64]*Bucket{}
-	clients := map[string]*Aggregate{}
-	models := map[string]*Aggregate{}
-	endpoints := map[string]*Aggregate{}
+	clients := map[breakdownKey]*Aggregate{}
+	models := map[breakdownKey]*Aggregate{}
+	backends := map[breakdownKey]*Aggregate{}
+	endpoints := map[breakdownKey]*Aggregate{}
 
 	for _, record := range records {
 		addRecord(&result.Summary, record)
@@ -128,9 +136,10 @@ func AggregateRecords(cfg config.UsageLogConfig, query Query, interval string, t
 			buckets[bucketStart] = bucket
 		}
 		addRecord(&bucket.Summary, record)
-		addRecord(aggregateFor(clients, record.Client), record)
-		addRecord(aggregateFor(models, record.Model), record)
-		addRecord(aggregateFor(endpoints, record.Endpoint), record)
+		addRecord(aggregateFor(clients, breakdownKey{name: record.Client}), record)
+		addRecord(aggregateFor(models, breakdownKey{name: record.Model}), record)
+		addRecord(aggregateFor(backends, breakdownKey{name: record.Backend}), record)
+		addRecord(aggregateFor(endpoints, breakdownKey{name: record.Endpoint, backend: record.Backend}), record)
 	}
 
 	finalizeAggregate(&result.Summary)
@@ -141,6 +150,7 @@ func AggregateRecords(cfg config.UsageLogConfig, query Query, interval string, t
 	result.Breakdown = Breakdown{
 		Clients:   topBreakdown(clients, top),
 		Models:    topBreakdown(models, top),
+		Backends:  topBreakdown(backends, top),
 		Endpoints: topBreakdown(endpoints, top),
 	}
 	return result, nil
@@ -214,6 +224,9 @@ func matchRecord(record Record, query Query) bool {
 	if query.RouteGroup != "" && record.RouteGroup != query.RouteGroup {
 		return false
 	}
+	if query.Backend != "" && record.Backend != query.Backend {
+		return false
+	}
 	if query.Endpoint != "" && record.Endpoint != query.Endpoint {
 		return false
 	}
@@ -274,14 +287,11 @@ func finalizeAggregate(aggregate *Aggregate) {
 	}
 }
 
-func aggregateFor(items map[string]*Aggregate, name string) *Aggregate {
-	if name == "" {
-		name = "unknown"
-	}
-	item := items[name]
+func aggregateFor(items map[breakdownKey]*Aggregate, key breakdownKey) *Aggregate {
+	item := items[key]
 	if item == nil {
 		item = &Aggregate{}
-		items[name] = item
+		items[key] = item
 	}
 	return item
 }
@@ -297,15 +307,24 @@ func sortedBuckets(items map[int64]*Bucket) []Bucket {
 	return out
 }
 
-func topBreakdown(items map[string]*Aggregate, limit int) []BreakdownItem {
+func topBreakdown(items map[breakdownKey]*Aggregate, limit int) []BreakdownItem {
 	out := make([]BreakdownItem, 0, len(items))
-	for name, summary := range items {
-		item := BreakdownItem{Name: name, Summary: *summary}
+	for key, summary := range items {
+		item := BreakdownItem{Name: key.name, Backend: key.backend, Summary: *summary}
+		if item.Name == "" {
+			item.Name = "unknown"
+		}
 		finalizeAggregate(&item.Summary)
 		out = append(out, item)
 	}
 	sort.Slice(out, func(i, j int) bool {
 		if out[i].Summary.TotalTokens == out[j].Summary.TotalTokens {
+			if out[i].Summary.Requests == out[j].Summary.Requests {
+				if out[i].Backend != out[j].Backend {
+					return out[i].Backend < out[j].Backend
+				}
+				return out[i].Name < out[j].Name
+			}
 			return out[i].Summary.Requests > out[j].Summary.Requests
 		}
 		return out[i].Summary.TotalTokens > out[j].Summary.TotalTokens

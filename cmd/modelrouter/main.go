@@ -21,11 +21,16 @@ import (
 func main() {
 	addr := flag.String("addr", ":8080", "HTTP listen address")
 	configPath := flag.String("config", "config.json", "path to JSON config file")
+	checkOnly := flag.Bool("check", false, "validate configuration and exit without starting the server")
 	flag.Parse()
 
 	cfg, err := config.LoadFile(*configPath)
 	if err != nil {
 		log.Fatalf("load config: %v", err)
+	}
+	if *checkOnly {
+		log.Printf("configuration valid: %d models, %d route groups, %d backends", len(cfg.Models), len(cfg.RouteGroups), len(cfg.Backends))
+		return
 	}
 
 	store := router.NewStore(cfg)
@@ -39,6 +44,10 @@ func main() {
 			influxExporter.Reconfigure(next.Metrics.InfluxDB)
 		})
 
+	serve(*addr, routes(proxyHandler, adminHandler), proxyHandler, influxExporter)
+}
+
+func routes(proxyHandler *proxy.Handler, adminHandler *admin.Handler) *http.ServeMux {
 	mux := http.NewServeMux()
 	mux.HandleFunc("/v1/models", proxyHandler.Models)
 	mux.HandleFunc("/v1/chat/completions", proxyHandler.ChatCompletions)
@@ -50,6 +59,8 @@ func main() {
 	mux.HandleFunc("/admin/models/", adminHandler.Models)
 	mux.HandleFunc("/admin/route-groups", adminHandler.RouteGroups)
 	mux.HandleFunc("/admin/route-groups/", adminHandler.RouteGroups)
+	mux.HandleFunc("/admin/backends", adminHandler.Backends)
+	mux.HandleFunc("/admin/backends/", adminHandler.Backends)
 	mux.HandleFunc("/admin/client-keys", adminHandler.ClientKeys)
 	mux.HandleFunc("/admin/client-keys/", adminHandler.ClientKeys)
 	mux.HandleFunc("/admin/access-groups", adminHandler.AccessGroups)
@@ -66,15 +77,18 @@ func main() {
 		w.WriteHeader(http.StatusOK)
 		_, _ = w.Write([]byte("ok\n"))
 	})
+	return mux
+}
 
+func serve(addr string, mux *http.ServeMux, proxyHandler *proxy.Handler, influxExporter *metrics.InfluxDBExporter) {
 	server := &http.Server{
-		Addr:              *addr,
+		Addr:              addr,
 		Handler:           mux,
 		ReadHeaderTimeout: 10 * time.Second,
 	}
 
 	go func() {
-		log.Printf("modelrouter listening on %s", *addr)
+		log.Printf("modelrouter listening on %s", addr)
 		if err := server.ListenAndServe(); err != nil && err != http.ErrServerClosed {
 			log.Fatalf("server: %v", err)
 		}

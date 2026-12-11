@@ -45,6 +45,7 @@ type Record struct {
 	Client              string  `json:"client"`
 	Model               string  `json:"model"`
 	RouteGroup          string  `json:"route_group"`
+	Backend             string  `json:"backend"`
 	Endpoint            string  `json:"endpoint"`
 	StatusCode          int     `json:"status_code"`
 	DurationMS          float64 `json:"duration_ms"`
@@ -238,6 +239,7 @@ func recordFromEvent(now time.Time, ev metrics.Event) Record {
 		Client:              ev.Client,
 		Model:               ev.Model,
 		RouteGroup:          ev.RouteGroup,
+		Backend:             ev.Backend,
 		Endpoint:            ev.Endpoint,
 		StatusCode:          ev.StatusCode,
 		DurationMS:          durationMS(ev.Duration),

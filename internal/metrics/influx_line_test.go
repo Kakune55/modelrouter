@@ -14,6 +14,7 @@ func TestEncodeInfluxLine(t *testing.T) {
 		Model:              "public model",
 		UpstreamModel:      "provider/model,1",
 		RouteGroup:         "group=primary",
+		Backend:            "primary",
 		Endpoint:           "endpoint-a",
 		APIEndpoint:        "/v1/chat/completions",
 		StatusCode:         200,
@@ -38,7 +39,7 @@ func TestEncodeInfluxLine(t *testing.T) {
 	if err != nil {
 		t.Fatalf("EncodeInfluxLine() error = %v", err)
 	}
-	want := "modelrouter_request,api_endpoint=/v1/chat/completions,backend=endpoint-a,client=client\\ a,environment=prod\\ east,instance=router\\,1,model=provider/model\\,1,requested_model=public\\ model,route_group=group\\=primary,status_code=200,stream=true requests=1i,duration_ms=2500,upstream_duration_ms=2400,bytes_out=1024i,input_tokens=10i,output_tokens=20i,total_tokens=30i,cache_read_tokens=4i,reasoning_tokens=6i,retry_count=1i,success=true,ttft_ms=125,generation_ms=2000,end_to_end_tokens_per_second=8,tokens_per_second=10 1700000000000000123"
+	want := "modelrouter_request,api_endpoint=/v1/chat/completions,backend=primary,client=client\\ a,endpoint=endpoint-a,environment=prod\\ east,instance=router\\,1,model=provider/model\\,1,requested_model=public\\ model,route_group=group\\=primary,status_code=200,stream=true requests=1i,duration_ms=2500,upstream_duration_ms=2400,bytes_out=1024i,input_tokens=10i,output_tokens=20i,total_tokens=30i,cache_read_tokens=4i,reasoning_tokens=6i,retry_count=1i,success=true,ttft_ms=125,generation_ms=2000,end_to_end_tokens_per_second=8,tokens_per_second=10 1700000000000000123"
 	if got != want {
 		t.Fatalf("line protocol mismatch\n got: %s\nwant: %s", got, want)
 	}
@@ -59,9 +60,10 @@ func TestEncodeInfluxLineOmitsUnavailableDerivedFields(t *testing.T) {
 }
 
 func TestEncodeInfluxLineBuiltInTagsTakePrecedence(t *testing.T) {
-	got, err := EncodeInfluxLine(Event{Client: "actual-client", Endpoint: "actual-backend", StatusCode: 204}, map[string]string{
+	got, err := EncodeInfluxLine(Event{Client: "actual-client", Backend: "actual-backend", Endpoint: "replica", StatusCode: 204}, map[string]string{
 		"client":      "configured-client",
 		"backend":     "configured-backend",
+		"endpoint":    "configured-endpoint",
 		"status_code": "500",
 		"stream":      "true",
 	}, time.Unix(10, 0))
@@ -69,7 +71,7 @@ func TestEncodeInfluxLineBuiltInTagsTakePrecedence(t *testing.T) {
 		t.Fatalf("EncodeInfluxLine() error = %v", err)
 	}
 	if !strings.Contains(got, ",backend=actual-backend,") || !strings.Contains(got, ",client=actual-client,") ||
-		!strings.Contains(got, ",status_code=204,stream=false ") {
+		!strings.Contains(got, ",endpoint=replica,status_code=204,stream=false ") {
 		t.Fatalf("built-in tags did not take precedence: %s", got)
 	}
 	if strings.Contains(got, "configured-client") || strings.Contains(got, "configured-backend") ||

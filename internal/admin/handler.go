@@ -11,6 +11,7 @@ import (
 	"maps"
 	"net/http"
 	"net/url"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -178,7 +179,7 @@ func (h *Handler) RouteGroups(w http.ResponseWriter, r *http.Request) {
 	switch r.Method {
 	case http.MethodGet:
 		if hasName {
-			group, ok := redactedConfig(h.store.Get().Config).RouteGroups[name]
+			group, ok := h.store.Get().Config.RouteGroups[name]
 			if !ok {
 				writeAdminError(w, http.StatusNotFound, "route group not found")
 				return
@@ -186,7 +187,7 @@ func (h *Handler) RouteGroups(w http.ResponseWriter, r *http.Request) {
 			writeJSON(w, http.StatusOK, group)
 			return
 		}
-		writeJSON(w, http.StatusOK, redactedConfig(h.store.Get().Config).RouteGroups)
+		writeJSON(w, http.StatusOK, h.store.Get().Config.RouteGroups)
 	case http.MethodPut:
 		if !hasName {
 			writeAdminError(w, http.StatusMethodNotAllowed, "method not allowed")
@@ -222,6 +223,62 @@ func (h *Handler) RouteGroups(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		writeJSON(w, http.StatusOK, map[string]string{"status": "deleted", "name": name, "persisted": "true"})
+	default:
+		writeAdminError(w, http.StatusMethodNotAllowed, "method not allowed")
+	}
+}
+
+func (h *Handler) Backends(w http.ResponseWriter, r *http.Request) {
+	if !h.authorize(w, r, configPermissionForMethod(r.Method)) {
+		return
+	}
+	name, hasName, ok := resourceName(r.URL.EscapedPath(), "/admin/backends")
+	if !ok {
+		writeAdminError(w, http.StatusNotFound, "not found")
+		return
+	}
+	switch r.Method {
+	case http.MethodGet:
+		backends := redactedConfig(h.store.Get().Config).Backends
+		if !hasName {
+			writeJSON(w, http.StatusOK, backends)
+			return
+		}
+		backend, exists := backends[name]
+		if !exists {
+			writeAdminError(w, http.StatusNotFound, "backend not found")
+			return
+		}
+		writeJSON(w, http.StatusOK, backend)
+	case http.MethodPut, http.MethodDelete:
+		if !hasName {
+			writeAdminError(w, http.StatusMethodNotAllowed, "method not allowed")
+			return
+		}
+		var backend config.BackendConfig
+		status := "deleted"
+		if r.Method == http.MethodPut {
+			if !decodeAdminJSON(w, r, &backend) {
+				return
+			}
+			status = "updated"
+		}
+		err := h.updateConfigChecked(func(cfg *config.Config) error {
+			if r.Method == http.MethodPut {
+				cfg.Backends[name] = backend
+			} else {
+				if _, exists := cfg.Backends[name]; !exists {
+					return configUpdateError{status: http.StatusNotFound, err: errors.New("backend not found")}
+				}
+				delete(cfg.Backends, name)
+			}
+			return nil
+		})
+		if err != nil {
+			writeAdminError(w, statusForConfigError(err), err.Error())
+			return
+		}
+		writeJSON(w, http.StatusOK, map[string]string{"status": status, "name": name, "persisted": "true"})
 	default:
 		writeAdminError(w, http.StatusMethodNotAllowed, "method not allowed")
 	}
@@ -442,14 +499,10 @@ func (h *Handler) Metrics(w http.ResponseWriter, r *http.Request) {
 	}
 	stats := h.recorder.Snapshot()
 	query := metricsQueryFromRequest(r)
-	items := filterCounters(stats.Items, query)
-	clients := filterCounters(stats.ByClient, query)
-	models := filterCounters(stats.ByModel, query)
-	endpoints := filterCounters(stats.ByEndpoint, query)
-	recent := filterRecent(stats.Recent, query)
-
-	switch strings.TrimPrefix(r.URL.Path, "/admin/metrics") {
+	path := strings.TrimPrefix(r.URL.Path, "/admin/metrics")
+	switch path {
 	case "", "/":
+		items := filterCounters(stats.Items, query)
 		paged := paginateCounters(items, query)
 		writeJSON(w, http.StatusOK, map[string]any{
 			"generated_at_unix_sec": stats.GeneratedAtUnixSec,
@@ -464,16 +517,13 @@ func (h *Handler) Metrics(w http.ResponseWriter, r *http.Request) {
 			"summary":               stats.Summary,
 			"windows":               stats.Windows,
 		})
-	case "/clients":
-		paged := paginateCounters(clients, query)
-		writeJSON(w, http.StatusOK, map[string]any{"meta": pageMeta(len(clients), query, len(paged)), "items": paged})
-	case "/models":
-		paged := paginateCounters(models, query)
-		writeJSON(w, http.StatusOK, map[string]any{"meta": pageMeta(len(models), query, len(paged)), "items": paged})
-	case "/endpoints":
-		paged := paginateCounters(endpoints, query)
-		writeJSON(w, http.StatusOK, map[string]any{"meta": pageMeta(len(endpoints), query, len(paged)), "items": paged})
+	case "/clients", "/models", "/backends", "/endpoints":
+		dimension := strings.TrimSuffix(strings.TrimPrefix(path, "/"), "s")
+		items := metrics.AggregateCounters(filterCounters(stats.Items, query), dimension)
+		paged := paginateCounters(items, query)
+		writeJSON(w, http.StatusOK, map[string]any{"meta": pageMeta(len(items), query, len(paged)), "items": paged})
 	case "/recent":
+		recent := filterRecent(stats.Recent, query)
 		paged := limitRecent(recent, query.Limit)
 		writeJSON(w, http.StatusOK, map[string]any{"meta": pageMeta(len(recent), query, len(paged)), "items": paged})
 	default:
@@ -536,6 +586,7 @@ type metricsQuery struct {
 	Client     string `json:"client,omitempty"`
 	Model      string `json:"model,omitempty"`
 	RouteGroup string `json:"route_group,omitempty"`
+	Backend    string `json:"backend,omitempty"`
 	Endpoint   string `json:"endpoint,omitempty"`
 	Limit      int    `json:"limit"`
 	Offset     int    `json:"offset"`
@@ -548,6 +599,7 @@ func usageQueryFromRequest(r *http.Request) usage.Query {
 		limitDefault = 100
 	}
 	return usage.Query{
+		Backend:    values.Get("backend"),
 		Client:     values.Get("client"),
 		Model:      values.Get("model"),
 		RouteGroup: values.Get("route_group"),
@@ -665,51 +717,37 @@ func redactedConfig(cfg *config.Config) *config.Config {
 	if cfg == nil {
 		return nil
 	}
-	clone := *cfg
+	clone := cloneConfig(cfg)
 	if clone.Metrics.InfluxDB.Token != "" {
 		clone.Metrics.InfluxDB.Token = "********"
 	}
-	clone.Metrics.InfluxDB.Tags = cloneStringMap(cfg.Metrics.InfluxDB.Tags)
 	if clone.Admin.Token != "" {
 		clone.Admin.Token = "********"
 	}
-	clone.Admin.Keys = append([]config.AdminKeyConfig(nil), cfg.Admin.Keys...)
 	for i := range clone.Admin.Keys {
 		if clone.Admin.Keys[i].Key != "" {
 			clone.Admin.Keys[i].Key = "********"
 		}
-		clone.Admin.Keys[i].Permissions = append([]string(nil), clone.Admin.Keys[i].Permissions...)
 	}
-	clone.Auth.Keys = append([]config.ClientKeyConfig(nil), cfg.Auth.Keys...)
 	for i := range clone.Auth.Keys {
 		if clone.Auth.Keys[i].Key != "" {
 			clone.Auth.Keys[i].Key = "********"
 		}
 	}
-	clone.Models = make(map[string]config.ModelConfig, len(cfg.Models))
-	maps.Copy(clone.Models, cfg.Models)
-	clone.AccessGroups = make(map[string]config.AccessGroupConfig, len(cfg.AccessGroups))
-	for key, value := range cfg.AccessGroups {
-		value.AllowedModels = append([]string(nil), value.AllowedModels...)
-		value.BlockedModels = append([]string(nil), value.BlockedModels...)
-		clone.AccessGroups[key] = value
-	}
-	clone.RouteGroups = make(map[string]config.RouteGroupConfig, len(cfg.RouteGroups))
-	for key, value := range cfg.RouteGroups {
-		value.Endpoints = append([]config.EndpointConfig(nil), value.Endpoints...)
+	for _, value := range clone.Backends {
 		for i := range value.Endpoints {
 			if value.Endpoints[i].APIKey != "" {
 				value.Endpoints[i].APIKey = "********"
 			}
 		}
-		clone.RouteGroups[key] = value
 	}
-	return &clone
+	return clone
 }
 
 func metricsQueryFromRequest(r *http.Request) metricsQuery {
 	values := r.URL.Query()
 	return metricsQuery{
+		Backend:    values.Get("backend"),
 		Client:     values.Get("client"),
 		Model:      values.Get("model"),
 		RouteGroup: values.Get("route_group"),
@@ -753,6 +791,9 @@ func boundedInt64(raw string, fallback, min int64) int64 {
 func filterCounters(items []metrics.Counter, query metricsQuery) []metrics.Counter {
 	out := make([]metrics.Counter, 0, len(items))
 	for _, item := range items {
+		if query.Backend != "" && item.Backend != query.Backend {
+			continue
+		}
 		if query.Client != "" && item.Client != query.Client {
 			continue
 		}
@@ -773,6 +814,9 @@ func filterCounters(items []metrics.Counter, query metricsQuery) []metrics.Count
 func filterRecent(items []metrics.EventRecord, query metricsQuery) []metrics.EventRecord {
 	out := make([]metrics.EventRecord, 0, len(items))
 	for _, item := range items {
+		if query.Backend != "" && item.Backend != query.Backend {
+			continue
+		}
 		if query.Client != "" && item.Client != query.Client {
 			continue
 		}
@@ -848,6 +892,7 @@ func prometheusMetrics(snapshot metrics.Snapshot, health []router.EndpointHealth
 	for _, item := range health {
 		labels := []prometheusLabel{
 			{Name: "route_group", Value: item.RouteGroup},
+			{Name: "backend", Value: item.Backend},
 			{Name: "endpoint", Value: item.Endpoint},
 			{Name: "model", Value: item.Model},
 		}
@@ -870,6 +915,7 @@ func prometheusCounterLabels(item metrics.Counter) []prometheusLabel {
 		{Name: "client", Value: item.Client},
 		{Name: "model", Value: item.Model},
 		{Name: "route_group", Value: item.RouteGroup},
+		{Name: "backend", Value: item.Backend},
 		{Name: "endpoint", Value: item.Endpoint},
 	}
 }
@@ -915,6 +961,7 @@ func pageMeta(total int, query metricsQuery, returned int) map[string]any {
 		"limit":    query.Limit,
 		"offset":   query.Offset,
 		"filters": map[string]string{
+			"backend":     query.Backend,
 			"client":      query.Client,
 			"model":       query.Model,
 			"route_group": query.RouteGroup,
@@ -930,6 +977,7 @@ func usagePageMeta(total int, query usage.Query, returned int) map[string]any {
 		"limit":    query.Limit,
 		"offset":   query.Offset,
 		"filters": map[string]any{
+			"backend":     query.Backend,
 			"client":      query.Client,
 			"model":       query.Model,
 			"route_group": query.RouteGroup,
@@ -1009,21 +1057,55 @@ func cloneConfig(cfg *config.Config) *config.Config {
 	}
 	clone.RouteGroups = make(map[string]config.RouteGroupConfig, len(cfg.RouteGroups))
 	for key, value := range cfg.RouteGroups {
-		value.Endpoints = append([]config.EndpointConfig(nil), value.Endpoints...)
-		for i := range value.Endpoints {
-			if value.Endpoints[i].Headers != nil {
-				headers := make(map[string]string, len(value.Endpoints[i].Headers))
-				maps.Copy(headers, value.Endpoints[i].Headers)
-				value.Endpoints[i].Headers = headers
-			}
+		value.RequestDefaults = cloneFields(value.RequestDefaults)
+		value.RequestOverrides = cloneFields(value.RequestOverrides)
+		value.Backends = slices.Clone(value.Backends)
+		for i := range value.Backends {
+			ref := &value.Backends[i]
+			ref.RequestDefaults = cloneFields(ref.RequestDefaults)
+			ref.RequestOverrides = cloneFields(ref.RequestOverrides)
 		}
 		clone.RouteGroups[key] = value
+	}
+	clone.Backends = make(map[string]config.BackendConfig, len(cfg.Backends))
+	for key, value := range cfg.Backends {
+		value.Endpoints = slices.Clone(value.Endpoints)
+		for i := range value.Endpoints {
+			ep := &value.Endpoints[i]
+			ep.Headers = maps.Clone(ep.Headers)
+			ep.RequestDefaults = cloneFields(ep.RequestDefaults)
+			ep.RequestOverrides = cloneFields(ep.RequestOverrides)
+		}
+		clone.Backends[key] = value
 	}
 	return &clone
 }
 
 func cloneStringMap(source map[string]string) map[string]string {
 	return maps.Clone(source)
+}
+
+func cloneFields(fields map[string]any) map[string]any {
+	clone := maps.Clone(fields)
+	for key, value := range clone {
+		clone[key] = cloneJSONValue(value)
+	}
+	return clone
+}
+
+func cloneJSONValue(value any) any {
+	switch v := value.(type) {
+	case map[string]any:
+		return cloneFields(v)
+	case []any:
+		clone := slices.Clone(v)
+		for i := range clone {
+			clone[i] = cloneJSONValue(clone[i])
+		}
+		return clone
+	default:
+		return value
+	}
 }
 
 func decodeAdminJSON(w http.ResponseWriter, r *http.Request, out any) bool {

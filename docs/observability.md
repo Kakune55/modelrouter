@@ -5,12 +5,13 @@ modelrouter 在内存中记录请求数、延迟、token、流式响应和 endpo
 ## 指标接口
 
 - `/admin/overview`：累计 summary、最近窗口、endpoint 健康状态和指标导出器状态。
-- `/admin/health`：endpoint 健康、冷却和当前并发状态。
+- `/admin/health`：按路由组、后端、接入点列出健康和冷却状态。`backend_inflight` 为后端共享计数，`ref_inflight` 为当前组的引用计数，`inflight` 为实际接入点计数；同一共享计数会出现在多行，不能跨行直接求和。
 - `/admin/limits`：客户端限流配置、当前总并发和各 endpoint 当前并发状态。
-- `/admin/metrics`：按 client、model、route group 和 endpoint 组合的累计指标。
+- `/admin/metrics`：按 client、model、route group、backend 和 endpoint 组合的累计指标。
 - `/admin/metrics/summary`：全局 summary 和最近窗口。
 - `/admin/metrics/clients`：按 client 聚合。
 - `/admin/metrics/models`：按 model 聚合。
+- `/admin/metrics/backends`：按共享后端聚合，跨路由组累计。
 - `/admin/metrics/endpoints`：按 endpoint 聚合。
 - `/admin/metrics/recent`：最近请求事件。
 - `/metrics`：Prometheus text format。
@@ -38,6 +39,7 @@ curl.exe http://localhost:8080/metrics `
 - `/admin/metrics`
 - `/admin/metrics/clients`
 - `/admin/metrics/models`
+- `/admin/metrics/backends`
 - `/admin/metrics/endpoints`
 - `/admin/metrics/recent`
 
@@ -46,6 +48,7 @@ curl.exe http://localhost:8080/metrics `
 - `client`：客户端名称。
 - `model`：公开模型名。
 - `route_group`：路由组。
+- `backend`：共享模型后端。
 - `endpoint`：上游 endpoint。
 - `limit`：返回数量，默认 `100`，最大 `1000`。
 - `offset`：分页偏移，默认 `0`。
@@ -121,9 +124,12 @@ curl.exe "http://localhost:8080/admin/metrics?client=default-client&model=public
 - `requested_model`：客户端请求中的公开模型名
 - `model`：根据 endpoint、model 配置优先级最终发送给上游的模型名
 - `route_group`
-- `backend`：最终响应请求或最后实际尝试的上游实例；没有发起上游请求时省略
+- `backend`：最终响应请求或最后实际尝试的**共享模型后端**，不是实际接入点名称
+- `endpoint`：该后端内实际尝试的接入点；没有发起上游请求时两者均省略
 - `status_code`
 - `stream`
+
+升级前的 InfluxDB 数据不会回填：旧数据的 `backend` 表示接入点，新数据用 `backend` 表示共享后端、`endpoint` 表示接入点。跨版本查询或仪表盘应区分这两种口径。
 
 主要 fields：
 
@@ -196,7 +202,7 @@ InfluxDB 2 Data Explorer 默认生成的 `aggregateWindow()` 会将 `_time` 对�
 usage_logs/usage-2026-04-29.jsonl
 ```
 
-记录包含 client、model、route group、endpoint、状态码、耗时、输出字节数、token 用量、TTFT、token 速率和错误摘要。不会记录 `messages`、prompt 或响应正文。
+记录包含 client、model、route group、backend、endpoint、状态码、耗时、输出字节数、token 用量、TTFT、token 速率和错误摘要。不会记录 `messages`、prompt 或响应正文。
 
 日志通过有界内存队列批量刷盘，默认最多缓存 `4096` 条，攒满 `100` 条或等待 `1` 秒后写入。磁盘长时间阻塞导致队列满时，新记录会被丢弃，避免影响代理请求；服务正常退出时会尽量写完队列中的剩余记录。
 
@@ -206,7 +212,7 @@ usage_logs/usage-2026-04-29.jsonl
 
 - `/admin/usage`：查询历史明细。
 - `/admin/usage/recent`：查询最近记录。
-- `/admin/usage/summary`：返回汇总、时间序列和 client/model/endpoint 排行。
+- `/admin/usage/summary`：返回汇总、时间序列和 client/model/backend/endpoint 排行。
 
 明细查询支持指标接口的筛选和分页参数，还支持：
 

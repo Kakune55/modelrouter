@@ -24,10 +24,14 @@
 | `GET` | `/admin/models/{name}` | `config:read` | 获取指定模型 |
 | `PUT` | `/admin/models/{name}` | `config:write` | 新增或替换指定模型 |
 | `DELETE` | `/admin/models/{name}` | `config:write` | 删除指定模型 |
-| `GET` | `/admin/route-groups` | `config:read` | 获取路由组列表，上游密钥脱敏 |
+| `GET` | `/admin/route-groups` | `config:read` | 获取路由组和后端引用列表 |
 | `GET` | `/admin/route-groups/{name}` | `config:read` | 获取指定路由组 |
-| `PUT` | `/admin/route-groups/{name}` | `config:write` | 新增或替换路由组及其 endpoints |
+| `PUT` | `/admin/route-groups/{name}` | `config:write` | 新增或替换路由组及其有序后端引用 |
 | `DELETE` | `/admin/route-groups/{name}` | `config:write` | 删除未被模型引用的路由组 |
+| `GET` | `/admin/backends` | `config:read` | 列出共享后端和接入点，上游密钥脱敏 |
+| `GET` | `/admin/backends/{name}` | `config:read` | 获取一个共享后端 |
+| `PUT` | `/admin/backends/{name}` | `config:write` | 新增或替换后端、总并发上限和接入点 |
+| `DELETE` | `/admin/backends/{name}` | `config:write` | 删除未被路由组引用的后端 |
 | `GET` | `/admin/client-keys` | `client-keys:read` | 获取客户端 Key 列表，Key 值脱敏 |
 | `POST` | `/admin/client-keys` | `client-keys:write` | 安全随机签发客户端 Key |
 | `GET` | `/admin/client-keys/{name}` | `client-keys:read` | 获取指定客户端 Key，Key 值脱敏 |
@@ -45,6 +49,7 @@
 | `GET` | `/admin/metrics/summary` | `metrics:read` | 获取全局汇总和最近窗口 |
 | `GET` | `/admin/metrics/clients` | `metrics:read` | 按客户端聚合 |
 | `GET` | `/admin/metrics/models` | `metrics:read` | 按模型聚合 |
+| `GET` | `/admin/metrics/backends` | `metrics:read` | 按共享后端聚合 |
 | `GET` | `/admin/metrics/endpoints` | `metrics:read` | 按 endpoint 聚合 |
 | `GET` | `/admin/metrics/recent` | `metrics:read` | 获取最近请求事件 |
 | `GET` | `/admin/usage` | `metrics:read` | 查询历史用量明细 |
@@ -158,12 +163,13 @@ curl.exe -X POST http://localhost:8080/admin/reload `
 
 - `/admin/models`、`/admin/models/{name}`
 - `/admin/route-groups`、`/admin/route-groups/{name}`
+- `/admin/backends`、`/admin/backends/{name}`
 - `/admin/client-keys`、`/admin/client-keys/{name}`
 - `/admin/access-groups`、`/admin/access-groups/{name}`
 
 集合和单项资源支持 `GET`，单项资源支持 `PUT` 和 `DELETE`；客户端 Key 集合额外支持 `POST` 签发。写入时会基于当前配置生成新配置，完整校验并写回配置文件，然后热更新内存配置。
 
-资源名称包含特殊字符时需要进行 URL encode。读取 route group 和客户端 key 时，敏感字段会被脱敏。
+资源名称包含特殊字符时需要进行 URL encode。读取共享后端和客户端 key 时，凭据会被脱敏。通过单项接口创建路由时，先创建后端，再创建引用它的路由组，最后创建模型；如需一次切换整张图，可使用 `PUT /admin/config`。
 
 新增或更新模型：
 

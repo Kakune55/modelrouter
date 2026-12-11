@@ -3,9 +3,56 @@ package config
 import (
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 )
+
+func TestDecodeRoutingSchema(t *testing.T) {
+	const routing = `{"models":{"demo":{"route_group":"group"}},"route_groups":{"group":{"strategy":"random","backends":[{"backend":"shared"}]}},"backends":{"shared":{"endpoints":[{"name":"a","base_url":"https://example.com"}]}}}`
+	cfg, err := DecodeJSON([]byte(routing))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := cfg.Backends["shared"].EffectiveStrategy(); got != StrategyFirstAvailable {
+		t.Fatalf("default backend strategy = %q", got)
+	}
+	const ref = `{"backend":"shared"}`
+	const ep = `{"name":"a","base_url":"https://example.com"}`
+	for _, tt := range []struct{ name, old, replacement, want string }{
+		{"missing backends map", `"backends":{"shared"`, `"absent":{"shared"`, "backends must not be empty"},
+		{"blank backend name", `"shared"`, `" "`, "must not be empty"},
+		{"unresolved reference", ref, `{"backend":"absent"}`, "missing backend"},
+		{"duplicate reference", ref, ref + "," + ref, "duplicate backend"},
+		{"no references", ref, "", "backends must not be empty"},
+		{"unsupported group strategy", `"random"`, `"ordered"`, "unsupported strategy"},
+		{"group overlay", `"strategy":`, `"request_defaults":{" ":true},"strategy":`, "empty request_defaults"},
+		{"legacy group endpoints", `"backends":[` + ref + `]`, `"endpoints":[` + ep + `]`, "endpoints are no longer supported"},
+		{"mixed old and new", `"strategy":`, `"endpoints":null,"strategy":`, "endpoints are no longer supported"},
+		{"negative reference weight", ref, `{"backend":"shared","weight":-1}`, "weight must not be negative"},
+		{"negative reference limit", ref, `{"backend":"shared","max_concurrency":-1}`, "max_concurrency must not be negative"},
+		{"reference overlay", ref, `{"backend":"shared","request_overrides":{"":0}}`, "empty request_overrides"},
+		{"negative backend limit", `"endpoints":`, `"max_concurrency":-1,"endpoints":`, "max_concurrency must not be negative"},
+		{"unsupported backend strategy", `"endpoints":`, `"strategy":"other","endpoints":`, "unsupported strategy"},
+		{"no endpoints", ep, "", "endpoints must not be empty"},
+		{"duplicate endpoints", ep, ep + "," + ep, "duplicate endpoint"},
+		{"negative endpoint weight", `"name":"a"`, `"name":"a","weight":-1`, "weight must not be negative"},
+		{"negative endpoint limit", `"name":"a"`, `"name":"a","max_concurrency":-1`, "max_concurrency must not be negative"},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			_, err := DecodeJSON([]byte(strings.ReplaceAll(routing, tt.old, tt.replacement)))
+			if err == nil || !strings.Contains(err.Error(), tt.want) {
+				t.Fatalf("error = %v, want %q", err, tt.want)
+			}
+		})
+	}
+}
+
+func TestExampleConfig(t *testing.T) {
+	if _, err := LoadFile(filepath.Join("..", "..", "config.example.json")); err != nil {
+		t.Fatal(err)
+	}
+}
 
 func TestValidateRejectsMissingRouteGroup(t *testing.T) {
 	cfg := &Config{
@@ -15,6 +62,11 @@ func TestValidateRejectsMissingRouteGroup(t *testing.T) {
 		RouteGroups: map[string]RouteGroupConfig{
 			"other": {
 				Strategy: StrategyRoundRobin,
+				Backends: []BackendRefConfig{{Backend: "pool"}},
+			},
+		},
+		Backends: map[string]BackendConfig{
+			"pool": {
 				Endpoints: []EndpointConfig{
 					{Name: "ep", BaseURL: "http://localhost:8081"},
 				},
@@ -48,6 +100,11 @@ func TestValidateAcceptsValidConfig(t *testing.T) {
 		RouteGroups: map[string]RouteGroupConfig{
 			"group": {
 				Strategy: StrategyRandom,
+				Backends: []BackendRefConfig{{Backend: "pool"}},
+			},
+		},
+		Backends: map[string]BackendConfig{
+			"pool": {
 				Endpoints: []EndpointConfig{
 					{Name: "ep", BaseURL: "http://localhost:8081"},
 				},
@@ -68,6 +125,11 @@ func TestValidateRejectsEmptyRequestOverrideField(t *testing.T) {
 		RouteGroups: map[string]RouteGroupConfig{
 			"group": {
 				Strategy: StrategyRoundRobin,
+				Backends: []BackendRefConfig{{Backend: "pool"}},
+			},
+		},
+		Backends: map[string]BackendConfig{
+			"pool": {
 				Endpoints: []EndpointConfig{
 					{
 						Name:    "ep",
@@ -94,6 +156,11 @@ func TestValidateRejectsEmptyRequestDefaultField(t *testing.T) {
 		RouteGroups: map[string]RouteGroupConfig{
 			"group": {
 				Strategy: StrategyRoundRobin,
+				Backends: []BackendRefConfig{{Backend: "pool"}},
+			},
+		},
+		Backends: map[string]BackendConfig{
+			"pool": {
 				Endpoints: []EndpointConfig{
 					{
 						Name:    "ep",
@@ -121,6 +188,11 @@ func TestValidateAcceptsWeightedStrategies(t *testing.T) {
 			RouteGroups: map[string]RouteGroupConfig{
 				"group": {
 					Strategy: strategy,
+					Backends: []BackendRefConfig{{Backend: "pool"}},
+				},
+			},
+			Backends: map[string]BackendConfig{
+				"pool": {
 					Endpoints: []EndpointConfig{
 						{Name: "ep", BaseURL: "http://localhost:8081", Weight: 2},
 					},
@@ -200,7 +272,12 @@ func TestValidateRejectsNegativeHTTPTimeouts(t *testing.T) {
 			},
 			RouteGroups: map[string]RouteGroupConfig{
 				"group": {
-					Strategy:  StrategyRoundRobin,
+					Strategy: StrategyRoundRobin,
+					Backends: []BackendRefConfig{{Backend: "pool"}},
+				},
+			},
+			Backends: map[string]BackendConfig{
+				"pool": {
 					Endpoints: []EndpointConfig{{Name: "ep", BaseURL: "http://localhost:8081"}},
 				},
 			},
@@ -220,6 +297,11 @@ func TestValidateRejectsNegativeMaxResponseBodyBytes(t *testing.T) {
 		RouteGroups: map[string]RouteGroupConfig{
 			"group": {
 				Strategy: StrategyRoundRobin,
+				Backends: []BackendRefConfig{{Backend: "pool"}},
+			},
+		},
+		Backends: map[string]BackendConfig{
+			"pool": {
 				Endpoints: []EndpointConfig{
 					{Name: "ep", BaseURL: "http://localhost:8081"},
 				},
@@ -347,7 +429,12 @@ func validConfigWithInfluxDB(influx InfluxDBConfig) *Config {
 		},
 		RouteGroups: map[string]RouteGroupConfig{
 			"group": {
-				Strategy:  StrategyRoundRobin,
+				Strategy: StrategyRoundRobin,
+				Backends: []BackendRefConfig{{Backend: "pool"}},
+			},
+		},
+		Backends: map[string]BackendConfig{
+			"pool": {
 				Endpoints: []EndpointConfig{{Name: "ep", BaseURL: "http://localhost:8081"}},
 			},
 		},
@@ -363,6 +450,11 @@ func TestSaveFileWritesLoadableConfig(t *testing.T) {
 		RouteGroups: map[string]RouteGroupConfig{
 			"group": {
 				Strategy: StrategyRoundRobin,
+				Backends: []BackendRefConfig{{Backend: "pool"}},
+			},
+		},
+		Backends: map[string]BackendConfig{
+			"pool": {
 				Endpoints: []EndpointConfig{
 					{Name: "ep", BaseURL: "http://localhost:8081"},
 				},
@@ -398,6 +490,11 @@ func TestValidateRejectsInvalidAdminPermission(t *testing.T) {
 		RouteGroups: map[string]RouteGroupConfig{
 			"group": {
 				Strategy: StrategyRoundRobin,
+				Backends: []BackendRefConfig{{Backend: "pool"}},
+			},
+		},
+		Backends: map[string]BackendConfig{
+			"pool": {
 				Endpoints: []EndpointConfig{
 					{Name: "ep", BaseURL: "http://localhost:8081"},
 				},
@@ -428,6 +525,11 @@ func TestValidateAcceptsSharedAccessGroup(t *testing.T) {
 		RouteGroups: map[string]RouteGroupConfig{
 			"group": {
 				Strategy: StrategyRoundRobin,
+				Backends: []BackendRefConfig{{Backend: "pool"}},
+			},
+		},
+		Backends: map[string]BackendConfig{
+			"pool": {
 				Endpoints: []EndpointConfig{
 					{Name: "ep", BaseURL: "http://localhost:8081"},
 				},
@@ -449,6 +551,11 @@ func TestValidateRejectsEnabledAuthWithoutKeys(t *testing.T) {
 		RouteGroups: map[string]RouteGroupConfig{
 			"group": {
 				Strategy: StrategyRoundRobin,
+				Backends: []BackendRefConfig{{Backend: "pool"}},
+			},
+		},
+		Backends: map[string]BackendConfig{
+			"pool": {
 				Endpoints: []EndpointConfig{
 					{Name: "ep", BaseURL: "http://localhost:8081"},
 				},
@@ -475,6 +582,11 @@ func TestValidateRejectsMissingAccessGroupReference(t *testing.T) {
 		RouteGroups: map[string]RouteGroupConfig{
 			"group": {
 				Strategy: StrategyRoundRobin,
+				Backends: []BackendRefConfig{{Backend: "pool"}},
+			},
+		},
+		Backends: map[string]BackendConfig{
+			"pool": {
 				Endpoints: []EndpointConfig{
 					{Name: "ep", BaseURL: "http://localhost:8081"},
 				},
@@ -504,6 +616,11 @@ func TestValidateRejectsEmptyAccessPattern(t *testing.T) {
 		RouteGroups: map[string]RouteGroupConfig{
 			"group": {
 				Strategy: StrategyRoundRobin,
+				Backends: []BackendRefConfig{{Backend: "pool"}},
+			},
+		},
+		Backends: map[string]BackendConfig{
+			"pool": {
 				Endpoints: []EndpointConfig{
 					{Name: "ep", BaseURL: "http://localhost:8081"},
 				},
@@ -546,6 +663,11 @@ func TestValidateRejectsNegativeRateLimit(t *testing.T) {
 				RouteGroups: map[string]RouteGroupConfig{
 					"group": {
 						Strategy: StrategyRoundRobin,
+						Backends: []BackendRefConfig{{Backend: "pool"}},
+					},
+				},
+				Backends: map[string]BackendConfig{
+					"pool": {
 						Endpoints: []EndpointConfig{
 							{Name: "ep", BaseURL: "http://localhost:8081"},
 						},
@@ -568,6 +690,11 @@ func TestValidateRejectsEmptyEndpointHeaderName(t *testing.T) {
 		RouteGroups: map[string]RouteGroupConfig{
 			"group": {
 				Strategy: StrategyRoundRobin,
+				Backends: []BackendRefConfig{{Backend: "pool"}},
+			},
+		},
+		Backends: map[string]BackendConfig{
+			"pool": {
 				Endpoints: []EndpointConfig{
 					{Name: "ep", BaseURL: "http://localhost:8081", Headers: map[string]string{"": "value"}},
 				},

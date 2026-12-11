@@ -102,3 +102,18 @@ func TestRecorderAggregatesAcrossShards(t *testing.T) {
 		t.Fatalf("item requests = %d", snapshot.Items[0].Requests)
 	}
 }
+func TestBackendSeriesIdentity(t *testing.T) {
+	r := NewRecorder()
+	for _, backend := range []string{"secondary", "primary", "primary"} {
+		r.Record(Event{RouteGroup: "group", Backend: backend, Endpoint: "replica"})
+	}
+	s := r.Snapshot()
+	for _, counters := range [][]Counter{s.Items, s.ByEndpoint, s.ByBackend} {
+		if len(counters) != 2 || counters[0].Backend != "primary" || counters[0].Requests != 2 || counters[1].Backend != "secondary" || counters[1].Requests != 1 {
+			t.Fatalf("unexpected backend counters: %+v", counters)
+		}
+	}
+	if s.Recent[0].Backend != "secondary" || s.Recent[0].Endpoint != "replica" || s.ByEndpoint[0].Endpoint != "replica" {
+		t.Fatalf("lost routing identity: %+v", s)
+	}
+}

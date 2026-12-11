@@ -34,20 +34,15 @@ func TestMetricsFiltersAndPaginates(t *testing.T) {
 			"model-a": {RouteGroup: "group"},
 			"model-b": {RouteGroup: "group"},
 		},
-		RouteGroups: map[string]config.RouteGroupConfig{
-			"group": {
-				Strategy: config.StrategyRoundRobin,
-				Endpoints: []config.EndpointConfig{
-					{Name: "endpoint", BaseURL: "http://127.0.0.1"},
-				},
-			},
-		},
+		RouteGroups: map[string]config.RouteGroupConfig{"group": {Strategy: config.StrategyRoundRobin, Backends: []config.BackendRefConfig{{Backend: "pool"}}}},
+		Backends:    map[string]config.BackendConfig{"pool": {Endpoints: []config.EndpointConfig{{Name: "endpoint", BaseURL: "http://127.0.0.1"}}}},
 	})
 	recorder := metrics.NewRecorder()
 	recorder.Record(metrics.Event{
 		Client:     "client-a",
 		Model:      "model-a",
 		RouteGroup: "group",
+		Backend:    "pool",
 		Endpoint:   "endpoint",
 		StatusCode: 200,
 		Duration:   time.Millisecond,
@@ -56,6 +51,7 @@ func TestMetricsFiltersAndPaginates(t *testing.T) {
 		Client:     "client-b",
 		Model:      "model-b",
 		RouteGroup: "group",
+		Backend:    "other",
 		Endpoint:   "endpoint",
 		StatusCode: 200,
 		Duration:   time.Millisecond,
@@ -86,6 +82,13 @@ func TestMetricsFiltersAndPaginates(t *testing.T) {
 	}
 	if len(resp.Items) != 1 || resp.Items[0].Client != "client-a" {
 		t.Fatalf("items = %+v", resp.Items)
+	}
+	for _, path := range []string{"/admin/metrics/backends?endpoint=endpoint&backend=pool", "/admin/metrics/clients?backend=pool", "/admin/metrics/recent?backend=pool"} {
+		rr := httptest.NewRecorder()
+		handler.Metrics(rr, httptest.NewRequest(http.MethodGet, path, nil))
+		if err := json.Unmarshal(rr.Body.Bytes(), &resp); err != nil || rr.Code != http.StatusOK || resp.Meta.Total != 1 || len(resp.Items) != 1 {
+			t.Fatalf("%s: %s", path, rr.Body.String())
+		}
 	}
 }
 
@@ -129,20 +132,15 @@ func TestPrometheusMetricsUsesAdminAuthAndTextFormat(t *testing.T) {
 		Models: map[string]config.ModelConfig{
 			`model-"a"`: {RouteGroup: "group"},
 		},
-		RouteGroups: map[string]config.RouteGroupConfig{
-			"group": {
-				Strategy: config.StrategyRoundRobin,
-				Endpoints: []config.EndpointConfig{
-					{Name: "endpoint", BaseURL: "http://127.0.0.1"},
-				},
-			},
-		},
+		RouteGroups: map[string]config.RouteGroupConfig{"group": {Strategy: config.StrategyRoundRobin, Backends: []config.BackendRefConfig{{Backend: "pool"}}}},
+		Backends:    map[string]config.BackendConfig{"pool": {Endpoints: []config.EndpointConfig{{Name: "endpoint", BaseURL: "http://127.0.0.1"}}}},
 	})
 	recorder := metrics.NewRecorder()
 	recorder.Record(metrics.Event{
 		Client:       `client\a`,
 		Model:        `model-"a"`,
 		RouteGroup:   "group",
+		Backend:      "pool",
 		Endpoint:     "endpoint",
 		StatusCode:   200,
 		Duration:     time.Millisecond,
@@ -175,9 +173,9 @@ func TestPrometheusMetricsUsesAdminAuthAndTextFormat(t *testing.T) {
 	for _, want := range []string{
 		"# TYPE modelrouter_requests_total counter",
 		"modelrouter_requests_total 1",
-		`modelrouter_route_requests_total{client="client\\a",model="model-\"a\"",route_group="group",endpoint="endpoint"} 1`,
-		`modelrouter_route_status_codes_total{client="client\\a",model="model-\"a\"",route_group="group",endpoint="endpoint",status_code="200"} 1`,
-		`modelrouter_endpoint_inflight{route_group="group",endpoint="endpoint",model=""} 0`,
+		`modelrouter_route_requests_total{client="client\\a",model="model-\"a\"",route_group="group",backend="pool",endpoint="endpoint"} 1`,
+		`modelrouter_route_status_codes_total{client="client\\a",model="model-\"a\"",route_group="group",backend="pool",endpoint="endpoint",status_code="200"} 1`,
+		`modelrouter_endpoint_inflight{route_group="group",backend="pool",endpoint="endpoint",model=""} 0`,
 	} {
 		if !strings.Contains(body, want) {
 			t.Fatalf("prometheus body missing %q:\n%s", want, body)
@@ -191,14 +189,8 @@ func TestAdminRequiresTokenWhenConfigured(t *testing.T) {
 		Models: map[string]config.ModelConfig{
 			"model-a": {RouteGroup: "group"},
 		},
-		RouteGroups: map[string]config.RouteGroupConfig{
-			"group": {
-				Strategy: config.StrategyRoundRobin,
-				Endpoints: []config.EndpointConfig{
-					{Name: "endpoint", BaseURL: "http://127.0.0.1"},
-				},
-			},
-		},
+		RouteGroups: map[string]config.RouteGroupConfig{"group": {Strategy: config.StrategyRoundRobin, Backends: []config.BackendRefConfig{{Backend: "pool"}}}},
+		Backends:    map[string]config.BackendConfig{"pool": {Endpoints: []config.EndpointConfig{{Name: "endpoint", BaseURL: "http://127.0.0.1"}}}},
 	})
 	handler := NewHandler(store, metrics.NewRecorder(), "")
 
@@ -230,14 +222,8 @@ func TestAdminKeyPermissions(t *testing.T) {
 		Models: map[string]config.ModelConfig{
 			"model-a": {RouteGroup: "group"},
 		},
-		RouteGroups: map[string]config.RouteGroupConfig{
-			"group": {
-				Strategy: config.StrategyRoundRobin,
-				Endpoints: []config.EndpointConfig{
-					{Name: "endpoint", BaseURL: "http://127.0.0.1"},
-				},
-			},
-		},
+		RouteGroups: map[string]config.RouteGroupConfig{"group": {Strategy: config.StrategyRoundRobin, Backends: []config.BackendRefConfig{{Backend: "pool"}}}},
+		Backends:    map[string]config.BackendConfig{"pool": {Endpoints: []config.EndpointConfig{{Name: "endpoint", BaseURL: "http://127.0.0.1"}}}},
 	})
 	var updatedConfig *config.Config
 	handler := NewHandler(store, metrics.NewRecorder(), configPath).WithConfigUpdateHook(func(cfg *config.Config) {
@@ -252,7 +238,7 @@ func TestAdminKeyPermissions(t *testing.T) {
 		t.Fatalf("read status = %d body = %s", readResp.Code, readResp.Body.String())
 	}
 
-	writeBody := []byte(`{"metrics":{"influxdb":{"enabled":true,"api_version":3,"url":"http://localhost:8181","database":"updated","token":"secret"}},"models":{"model-a":{"route_group":"group"}},"route_groups":{"group":{"strategy":"round_robin","endpoints":[{"name":"endpoint","base_url":"http://127.0.0.1"}]}}}`)
+	writeBody := []byte(`{"metrics":{"influxdb":{"enabled":true,"api_version":3,"url":"http://localhost:8181","database":"updated","token":"secret"}},"models":{"model-a":{"route_group":"group"}},"route_groups":{"group":{"strategy":"round_robin","backends":[{"backend":"pool"}]}},"backends":{"pool":{"endpoints":[{"name":"endpoint","base_url":"http://127.0.0.1"}]}}}`)
 	blockedReq := httptest.NewRequest(http.MethodPut, "/admin/config", bytes.NewReader(writeBody))
 	blockedReq.Header.Set("Authorization", "Bearer read-token")
 	blockedResp := httptest.NewRecorder()
@@ -296,12 +282,8 @@ func TestClientKeyPermissions(t *testing.T) {
 		},
 		AccessGroups: map[string]config.AccessGroupConfig{"default": {}},
 		Models:       map[string]config.ModelConfig{"model-a": {RouteGroup: "group"}},
-		RouteGroups: map[string]config.RouteGroupConfig{
-			"group": {
-				Strategy:  config.StrategyRoundRobin,
-				Endpoints: []config.EndpointConfig{{Name: "endpoint", BaseURL: "http://127.0.0.1"}},
-			},
-		},
+		RouteGroups:  map[string]config.RouteGroupConfig{"group": {Strategy: config.StrategyRoundRobin, Backends: []config.BackendRefConfig{{Backend: "pool"}}}},
+		Backends:     map[string]config.BackendConfig{"pool": {Endpoints: []config.EndpointConfig{{Name: "endpoint", BaseURL: "http://127.0.0.1"}}}},
 	})
 	handler := NewHandler(store, metrics.NewRecorder(), configPath)
 
@@ -508,12 +490,8 @@ func newClientKeyIssuanceHandler(t *testing.T, authEnabled bool) (*Handler, *rou
 		},
 		AccessGroups: map[string]config.AccessGroupConfig{"default": {}},
 		Models:       map[string]config.ModelConfig{"model-a": {RouteGroup: "group"}},
-		RouteGroups: map[string]config.RouteGroupConfig{
-			"group": {
-				Strategy:  config.StrategyRoundRobin,
-				Endpoints: []config.EndpointConfig{{Name: "endpoint", BaseURL: "http://127.0.0.1"}},
-			},
-		},
+		RouteGroups:  map[string]config.RouteGroupConfig{"group": {Strategy: config.StrategyRoundRobin, Backends: []config.BackendRefConfig{{Backend: "pool"}}}},
+		Backends:     map[string]config.BackendConfig{"pool": {Endpoints: []config.EndpointConfig{{Name: "endpoint", BaseURL: "http://127.0.0.1"}}}},
 	})
 	return NewHandler(store, metrics.NewRecorder(), configPath), store, configPath
 }
@@ -572,14 +550,8 @@ func TestAdminResourceConfigAPIs(t *testing.T) {
 		Models: map[string]config.ModelConfig{
 			"model-a": {RouteGroup: "group"},
 		},
-		RouteGroups: map[string]config.RouteGroupConfig{
-			"group": {
-				Strategy: config.StrategyRoundRobin,
-				Endpoints: []config.EndpointConfig{
-					{Name: "endpoint", BaseURL: "http://127.0.0.1"},
-				},
-			},
-		},
+		RouteGroups: map[string]config.RouteGroupConfig{"group": {Strategy: config.StrategyRoundRobin, Backends: []config.BackendRefConfig{{Backend: "pool"}}}},
+		Backends:    map[string]config.BackendConfig{"pool": {Endpoints: []config.EndpointConfig{{Name: "endpoint", BaseURL: "http://127.0.0.1"}}}},
 	})
 	handler := NewHandler(store, metrics.NewRecorder(), configPath)
 
@@ -604,7 +576,24 @@ func TestAdminResourceConfigAPIs(t *testing.T) {
 		t.Fatalf("delete referenced access group status = %d body = %s", deleteResp.Code, deleteResp.Body.String())
 	}
 
-	putAdminResource(t, handler.RouteGroups, "/admin/route-groups/group", `{"strategy":"round_robin","endpoints":[{"name":"endpoint","base_url":"http://127.0.0.1","api_key":"upstream-secret"}]}`)
+	putAdminResource(t, handler.Backends, "/admin/backends/pool", `{"endpoints":[{"name":"endpoint","base_url":"http://127.0.0.1","api_key":"upstream-secret"}]}`)
+	putAdminResource(t, handler.RouteGroups, "/admin/route-groups/group", `{"strategy":"round_robin","backends":[{"backend":"pool","max_concurrency":2}]}`)
+	for _, path := range []string{"/admin/backends", "/admin/backends/pool"} {
+		req := httptest.NewRequest(http.MethodGet, path, nil)
+		req.Header.Set("Authorization", "Bearer read-token")
+		resp := httptest.NewRecorder()
+		handler.Backends(resp, req)
+		if resp.Code != http.StatusOK || !strings.Contains(resp.Body.String(), "********") || strings.Contains(resp.Body.String(), "upstream-secret") {
+			t.Errorf("%s: expected redacted backend", path)
+		}
+	}
+	referenced := httptest.NewRequest(http.MethodDelete, "/admin/backends/pool", nil)
+	referenced.Header.Set("Authorization", "Bearer write-token")
+	blocked := httptest.NewRecorder()
+	handler.Backends(blocked, referenced)
+	if blocked.Code != http.StatusBadRequest {
+		t.Errorf("delete referenced backend: %d", blocked.Code)
+	}
 	routeGroupReq := httptest.NewRequest(http.MethodGet, "/admin/route-groups/group", nil)
 	routeGroupReq.Header.Set("Authorization", "Bearer read-token")
 	routeGroupResp := httptest.NewRecorder()
@@ -629,21 +618,17 @@ func TestAdminResourceConfigAPIs(t *testing.T) {
 	if !clientKeyExists(cfg.Auth.Keys, "client-b") {
 		t.Fatalf("persisted config missing client-b: %+v", cfg.Auth.Keys)
 	}
-	if cfg.RouteGroups["group"].Endpoints[0].APIKey != "upstream-secret" {
-		t.Fatalf("persisted route group lost api key: %+v", cfg.RouteGroups["group"])
+	if cfg.Backends["pool"].Endpoints[0].APIKey != "upstream-secret" || cfg.RouteGroups["group"].Backends[0].MaxConcurrency != 2 {
+		t.Fatal("persisted config lost backend credentials or reference limit")
 	}
 }
 
 func TestConcurrentConfigUpdatesPreserveChanges(t *testing.T) {
 	configPath := filepath.Join(t.TempDir(), "config.json")
 	store := router.NewStore(&config.Config{
-		Models: map[string]config.ModelConfig{"model-a": {RouteGroup: "group"}},
-		RouteGroups: map[string]config.RouteGroupConfig{
-			"group": {
-				Strategy:  config.StrategyRoundRobin,
-				Endpoints: []config.EndpointConfig{{Name: "endpoint", BaseURL: "http://127.0.0.1"}},
-			},
-		},
+		Models:      map[string]config.ModelConfig{"model-a": {RouteGroup: "group"}},
+		RouteGroups: map[string]config.RouteGroupConfig{"group": {Strategy: config.StrategyRoundRobin, Backends: []config.BackendRefConfig{{Backend: "pool"}}}},
+		Backends:    map[string]config.BackendConfig{"pool": {Endpoints: []config.EndpointConfig{{Name: "endpoint", BaseURL: "http://127.0.0.1"}}}},
 	})
 	handler := NewHandler(store, metrics.NewRecorder(), configPath)
 
@@ -718,14 +703,8 @@ func TestAdminConfigRedactsSecrets(t *testing.T) {
 		Models: map[string]config.ModelConfig{
 			"model-a": {RouteGroup: "group"},
 		},
-		RouteGroups: map[string]config.RouteGroupConfig{
-			"group": {
-				Strategy: config.StrategyRoundRobin,
-				Endpoints: []config.EndpointConfig{
-					{Name: "endpoint", BaseURL: "http://127.0.0.1", APIKey: "upstream-token"},
-				},
-			},
-		},
+		RouteGroups: map[string]config.RouteGroupConfig{"group": {Strategy: config.StrategyRoundRobin, Backends: []config.BackendRefConfig{{Backend: "pool"}}}},
+		Backends:    map[string]config.BackendConfig{"pool": {Endpoints: []config.EndpointConfig{{Name: "endpoint", BaseURL: "http://127.0.0.1", APIKey: "upstream-token"}}}},
 	})
 	handler := NewHandler(store, metrics.NewRecorder(), "")
 
@@ -745,6 +724,48 @@ func TestAdminConfigRedactsSecrets(t *testing.T) {
 	}
 }
 
+func TestConfigCloneIsolatesOverlaysAndEndpointCredentials(t *testing.T) {
+	fields := map[string]any{"nested": []any{map[string]any{"value": "original"}}}
+	cfg := &config.Config{
+		RouteGroups: map[string]config.RouteGroupConfig{"group": {
+			RequestDefaults: fields, RequestOverrides: fields,
+			Backends: []config.BackendRefConfig{{Backend: "pool", RequestDefaults: fields, RequestOverrides: fields}},
+		}},
+		Backends: map[string]config.BackendConfig{"pool": {Endpoints: []config.EndpointConfig{{APIKey: "test-key", Headers: map[string]string{"X-Test": "original"}, RequestDefaults: fields, RequestOverrides: fields}}}},
+	}
+	copy := redactedConfig(cfg)
+	g := copy.RouteGroups["group"]
+	r := &g.Backends[0]
+	e := &copy.Backends["pool"].Endpoints[0]
+	for _, m := range []map[string]any{g.RequestDefaults, g.RequestOverrides, r.RequestDefaults, r.RequestOverrides, e.RequestDefaults, e.RequestOverrides} {
+		m["nested"].([]any)[0].(map[string]any)["value"] = "changed"
+	}
+	r.Backend = "changed"
+	e.Headers["X-Test"] = "changed"
+	original := cfg.Backends["pool"].Endpoints[0]
+	if fields["nested"].([]any)[0].(map[string]any)["value"] != "original" || cfg.RouteGroups["group"].Backends[0].Backend != "pool" || original.Headers["X-Test"] != "original" || original.APIKey != "test-key" || e.APIKey != "********" {
+		t.Fatal("redacted clone leaked secrets or mutated the live config")
+	}
+}
+
+func TestAdminHealthIncludesBackendAndReferenceLimits(t *testing.T) {
+	h := NewHandler(router.NewStore(&config.Config{
+		RouteGroups: map[string]config.RouteGroupConfig{"group": {Backends: []config.BackendRefConfig{{Backend: "pool", MaxConcurrency: 2}}}},
+		Backends:    map[string]config.BackendConfig{"pool": {MaxConcurrency: 4, Endpoints: []config.EndpointConfig{{Name: "replica", MaxConcurrency: 3}}}},
+	}), metrics.NewRecorder(), "")
+	rr := httptest.NewRecorder()
+	h.Health(rr, httptest.NewRequest(http.MethodGet, "/admin/health", nil))
+	var rows []map[string]any
+	if err := json.Unmarshal(rr.Body.Bytes(), &rows); err != nil || len(rows) != 1 {
+		t.Fatalf("unexpected health response: %s", rr.Body.String())
+	}
+	for k, want := range map[string]any{"route_group": "group", "backend": "pool", "endpoint": "replica", "ref_max_concurrency": 2., "backend_max_concurrency": 4., "max_concurrency": 3., "ref_inflight": 0., "backend_inflight": 0., "inflight": 0.} {
+		if got := rows[0][k]; got != want {
+			t.Errorf("%s = %v, want %v", k, got, want)
+		}
+	}
+}
+
 func TestUsageReturnsHistory(t *testing.T) {
 	dir := t.TempDir()
 	body := []byte(`{"unix_sec":100,"time":"2026-04-29T00:00:01Z","client":"client-a","model":"model-a","route_group":"group","endpoint":"endpoint","status_code":200,"total_tokens":7,"success":true}` + "\n")
@@ -757,14 +778,8 @@ func TestUsageReturnsHistory(t *testing.T) {
 		Models: map[string]config.ModelConfig{
 			"model-a": {RouteGroup: "group"},
 		},
-		RouteGroups: map[string]config.RouteGroupConfig{
-			"group": {
-				Strategy: config.StrategyRoundRobin,
-				Endpoints: []config.EndpointConfig{
-					{Name: "endpoint", BaseURL: "http://127.0.0.1"},
-				},
-			},
-		},
+		RouteGroups: map[string]config.RouteGroupConfig{"group": {Strategy: config.StrategyRoundRobin, Backends: []config.BackendRefConfig{{Backend: "pool"}}}},
+		Backends:    map[string]config.BackendConfig{"pool": {Endpoints: []config.EndpointConfig{{Name: "endpoint", BaseURL: "http://127.0.0.1"}}}},
 	})
 	handler := NewHandler(store, metrics.NewRecorder(), "")
 
@@ -807,14 +822,8 @@ func TestUsageSummaryReturnsAggregate(t *testing.T) {
 		Models: map[string]config.ModelConfig{
 			"model-a": {RouteGroup: "group"},
 		},
-		RouteGroups: map[string]config.RouteGroupConfig{
-			"group": {
-				Strategy: config.StrategyRoundRobin,
-				Endpoints: []config.EndpointConfig{
-					{Name: "endpoint", BaseURL: "http://127.0.0.1"},
-				},
-			},
-		},
+		RouteGroups: map[string]config.RouteGroupConfig{"group": {Strategy: config.StrategyRoundRobin, Backends: []config.BackendRefConfig{{Backend: "pool"}}}},
+		Backends:    map[string]config.BackendConfig{"pool": {Endpoints: []config.EndpointConfig{{Name: "endpoint", BaseURL: "http://127.0.0.1"}}}},
 	})
 	handler := NewHandler(store, metrics.NewRecorder(), "")
 

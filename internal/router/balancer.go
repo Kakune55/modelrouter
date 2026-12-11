@@ -13,49 +13,49 @@ type Balancer interface {
 	Order(clientIP string) []int
 }
 
-func NewBalancer(strategy string, endpoints []config.EndpointConfig) Balancer {
+func newBalancer(strategy string, input []int) Balancer {
 	switch strategy {
 	case config.StrategyRandom:
-		return &randomBalancer{endpoints: endpoints}
+		return &randomBalancer{input: input}
 	case config.StrategyWeightedRoundRobin:
-		return newWeightedRoundRobinBalancer(endpoints)
+		return newWeightedRoundRobinBalancer(input)
 	case config.StrategyWeightedRandom:
-		return newWeightedRandomBalancer(endpoints)
+		return newWeightedRandomBalancer(input)
 	case config.StrategyIPHash:
-		return &ipHashBalancer{endpoints: endpoints}
+		return &ipHashBalancer{input: input}
 	case config.StrategyFirstAvailable:
-		return &firstBalancer{endpoints: endpoints}
+		return &firstBalancer{input: input}
 	default:
-		return &roundRobinBalancer{endpoints: endpoints}
+		return &roundRobinBalancer{input: input}
 	}
 }
 
 type roundRobinBalancer struct {
-	next      atomic.Uint64
-	endpoints []config.EndpointConfig
+	next  atomic.Uint64
+	input []int
 }
 
 func (b *roundRobinBalancer) Order(_ string) []int {
-	order := make([]int, 0, len(b.endpoints))
-	if len(b.endpoints) == 0 {
+	order := make([]int, 0, len(b.input))
+	if len(b.input) == 0 {
 		return order
 	}
-	idx := int(b.next.Add(1)-1) % len(b.endpoints)
-	for i := range b.endpoints {
-		order = append(order, (idx+i)%len(b.endpoints))
+	idx := int((b.next.Add(1) - 1) % uint64(len(b.input)))
+	for i := range b.input {
+		order = append(order, (idx+i)%len(b.input))
 	}
 	return order
 }
 
 type randomBalancer struct {
-	mu        sync.Mutex
-	rng       *rand.Rand
-	endpoints []config.EndpointConfig
+	mu    sync.Mutex
+	rng   *rand.Rand
+	input []int
 }
 
 func (b *randomBalancer) Order(_ string) []int {
-	order := make([]int, len(b.endpoints))
-	for i := range b.endpoints {
+	order := make([]int, len(b.input))
+	for i := range b.input {
 		order[i] = i
 	}
 	if len(order) == 0 {
@@ -73,25 +73,25 @@ func (b *randomBalancer) Order(_ string) []int {
 }
 
 type weightedRoundRobinBalancer struct {
-	mu        sync.Mutex
-	endpoints []config.EndpointConfig
-	weights   []int
-	current   []int
-	total     int
+	mu      sync.Mutex
+	input   []int
+	weights []int
+	current []int
+	total   int
 }
 
-func newWeightedRoundRobinBalancer(endpoints []config.EndpointConfig) Balancer {
-	weights, total := endpointWeights(endpoints)
+func newWeightedRoundRobinBalancer(input []int) Balancer {
+	weights, total := endpointWeights(input)
 	return &weightedRoundRobinBalancer{
-		endpoints: endpoints,
-		weights:   weights,
-		current:   make([]int, len(endpoints)),
-		total:     total,
+		input:   input,
+		weights: weights,
+		current: make([]int, len(input)),
+		total:   total,
 	}
 }
 
 func (b *weightedRoundRobinBalancer) Order(_ string) []int {
-	if len(b.endpoints) == 0 {
+	if len(b.input) == 0 {
 		return nil
 	}
 	b.mu.Lock()
@@ -105,28 +105,28 @@ func (b *weightedRoundRobinBalancer) Order(_ string) []int {
 	b.current[best] -= b.total
 	b.mu.Unlock()
 
-	return orderStartingAt(len(b.endpoints), best)
+	return orderStartingAt(len(b.input), best)
 }
 
 type weightedRandomBalancer struct {
-	mu        sync.Mutex
-	rng       *rand.Rand
-	endpoints []config.EndpointConfig
-	weights   []int
-	total     int
+	mu      sync.Mutex
+	rng     *rand.Rand
+	input   []int
+	weights []int
+	total   int
 }
 
-func newWeightedRandomBalancer(endpoints []config.EndpointConfig) Balancer {
-	weights, total := endpointWeights(endpoints)
+func newWeightedRandomBalancer(input []int) Balancer {
+	weights, total := endpointWeights(input)
 	return &weightedRandomBalancer{
-		endpoints: endpoints,
-		weights:   weights,
-		total:     total,
+		input:   input,
+		weights: weights,
+		total:   total,
 	}
 }
 
 func (b *weightedRandomBalancer) Order(_ string) []int {
-	if len(b.endpoints) == 0 {
+	if len(b.input) == 0 {
 		return nil
 	}
 	b.mu.Lock()
@@ -142,7 +142,7 @@ func (b *weightedRandomBalancer) Order(_ string) []int {
 			break
 		}
 	}
-	order := orderStartingAt(len(b.endpoints), best)
+	order := orderStartingAt(len(b.input), best)
 	if len(order) > 2 {
 		tail := order[1:]
 		b.rng.Shuffle(len(tail), func(i, j int) {
@@ -153,11 +153,11 @@ func (b *weightedRandomBalancer) Order(_ string) []int {
 	return order
 }
 
-func endpointWeights(endpoints []config.EndpointConfig) ([]int, int) {
-	weights := make([]int, len(endpoints))
+func endpointWeights(input []int) ([]int, int) {
+	weights := make([]int, len(input))
 	total := 0
-	for i, endpoint := range endpoints {
-		weight := endpoint.Weight
+	for i, endpoint := range input {
+		weight := endpoint
 		if weight <= 0 {
 			weight = 1
 		}
@@ -179,30 +179,30 @@ func orderStartingAt(length int, start int) []int {
 }
 
 type ipHashBalancer struct {
-	endpoints []config.EndpointConfig
+	input []int
 }
 
 func (b *ipHashBalancer) Order(clientIP string) []int {
-	order := make([]int, 0, len(b.endpoints))
-	if len(b.endpoints) == 0 {
+	order := make([]int, 0, len(b.input))
+	if len(b.input) == 0 {
 		return order
 	}
 	h := fnv.New32a()
 	_, _ = h.Write([]byte(clientIP))
-	idx := int(h.Sum32()) % len(b.endpoints)
-	for i := range b.endpoints {
-		order = append(order, (idx+i)%len(b.endpoints))
+	idx := int(uint64(h.Sum32()) % uint64(len(b.input)))
+	for i := range b.input {
+		order = append(order, (idx+i)%len(b.input))
 	}
 	return order
 }
 
 type firstBalancer struct {
-	endpoints []config.EndpointConfig
+	input []int
 }
 
 func (b *firstBalancer) Order(_ string) []int {
-	order := make([]int, 0, len(b.endpoints))
-	for i := range b.endpoints {
+	order := make([]int, 0, len(b.input))
+	for i := range b.input {
 		order = append(order, i)
 	}
 	return order
