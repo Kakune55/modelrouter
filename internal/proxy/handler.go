@@ -35,14 +35,16 @@ type eventExporter interface {
 }
 
 func NewHandler(store *router.Store, recorder *metrics.Recorder) *Handler {
+	// Retire pooled connections before vLLM's 5s keep-alive timeout.
+	// This does not limit active requests or pauses between SSE chunks.
+	transport := http.DefaultTransport.(*http.Transport).Clone()
+	transport.IdleConnTimeout = 3 * time.Second
 	return &Handler{
 		store:         store,
 		recorder:      recorder,
 		usageLogger:   usage.NewLogger(),
 		clientLimiter: newClientLimiter(),
-		client: &http.Client{
-			Timeout: 0,
-		},
+		client:        &http.Client{Transport: transport},
 	}
 }
 
@@ -53,10 +55,15 @@ func (h *Handler) WithMetricsExporter(exporter eventExporter) *Handler {
 }
 
 func (h *Handler) Close() {
-	if h == nil || h.usageLogger == nil {
+	if h == nil {
 		return
 	}
-	h.usageLogger.Close()
+	if h.client != nil {
+		h.client.CloseIdleConnections()
+	}
+	if h.usageLogger != nil {
+		h.usageLogger.Close()
+	}
 }
 
 func (h *Handler) ClientLimitStatus() any {

@@ -25,6 +25,36 @@ func (e *recordingEventExporter) Record(event metrics.Event) {
 	e.events = append(e.events, event)
 }
 
+func TestUpstreamIdleConnectionExpiresBeforeVLLM(t *testing.T) {
+	up := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("X-Peer", r.RemoteAddr)
+		w.WriteHeader(http.StatusNoContent)
+	}))
+	defer up.Close()
+	h := NewHandler(nil, nil)
+	defer h.Close()
+	if h.client.Transport == nil || h.client.Transport == http.DefaultTransport || h.client.Timeout != 0 {
+		t.Fatal("expected a private upstream transport without a client deadline")
+	}
+	peer := func() string {
+		t.Helper()
+		resp, err := h.client.Post(up.URL, "application/json", strings.NewReader("{}"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer resp.Body.Close()
+		return resp.Header.Get("X-Peer")
+	}
+	first := peer()
+	if peer() != first {
+		t.Fatal("expected immediate connection reuse")
+	}
+	time.Sleep(4 * time.Second)
+	if peer() == first {
+		t.Fatal("connection still reused near vLLM's 5s idle timeout")
+	}
+}
+
 func TestBackendFallbackRebuildsMergedRequest(t *testing.T) {
 	type object = map[string]any
 	type attempt struct {
