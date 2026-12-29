@@ -123,7 +123,7 @@ endpoint.model > model.upstream_model > 请求里的公开 model 名
 }
 ```
 
-如果同时配置 `headers.Authorization` 和 `api_key`，最终发往上游的 `Authorization` 以 `api_key` 为准。
+网关不会向上游转发客户端的 `Authorization` 或 `X-API-Key`，切换备用端点时也一样。上游需要鉴权时，请在对应端点的 `headers` 或 `api_key` 中配置。非空的 `api_key` 会覆盖 `headers.Authorization`；两者均未设置时不会发送 `Authorization`，无需手动配置空请求头。
 
 ## 路由策略
 

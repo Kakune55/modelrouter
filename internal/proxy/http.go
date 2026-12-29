@@ -73,7 +73,8 @@ func (r *activityReadCloser) Read(p []byte) (int, error) {
 
 func copyRequestHeaders(dst, src http.Header) {
 	for key, values := range src {
-		if hopByHopHeader(key) {
+		// Only endpoint configuration may supply upstream credentials.
+		if hopByHopHeader(key) || strings.EqualFold(key, "Authorization") || strings.EqualFold(key, "X-Api-Key") {
 			continue
 		}
 		for _, value := range values {

@@ -135,6 +135,49 @@ func TestBackendFallbackRebuildsMergedRequest(t *testing.T) {
 	}
 }
 
+func TestForwardIsolatesClientCredentials(t *testing.T) {
+	seen := make(chan http.Header, 1)
+	up := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		seen <- r.Header.Clone()
+		_, _ = io.WriteString(w, `{}`)
+	}))
+	defer up.Close()
+	h := NewHandler(nil, nil)
+	defer h.Close()
+
+	// Reuse the incoming request as in a fallback to another endpoint.
+	req := httptest.NewRequest(http.MethodPost, "/v1/chat/completions", nil)
+	req.Header.Add("Authorization", "Bearer client")
+	req.Header.Add("Authorization", "Bearer second")
+	req.Header.Set("X-API-KEY", "client-key")
+	req.Header.Set("X-Request-ID", "test-id")
+	before := req.Header.Clone()
+	for _, tc := range []struct {
+		path, apiKey string
+		headers      map[string]string
+		wantAuth     []string
+		wantKey      []string
+	}{
+		{path: "/chat/completions", apiKey: "upstream", headers: map[string]string{"Authorization": "override"}, wantAuth: []string{"Bearer upstream"}},
+		{path: "/chat/completions"},
+		{path: "/embeddings"},
+		{path: "/embeddings", headers: map[string]string{"Authorization": "custom", "X-Api-Key": "provider"}, wantAuth: []string{"custom"}, wantKey: []string{"provider"}},
+	} {
+		ep := config.EndpointConfig{BaseURL: up.URL, APIKey: tc.apiKey, Headers: tc.headers}
+		_, err := h.forward(httptest.NewRecorder(), req, []byte(`{}`), 0, 5*time.Second, 1024, ep, tc.path, time.Now())
+		if err != nil {
+			t.Fatal(err)
+		}
+		got := <-seen
+		if !reflect.DeepEqual(got.Values("Authorization"), tc.wantAuth) || !reflect.DeepEqual(got.Values("X-Api-Key"), tc.wantKey) {
+			t.Errorf("%s: unexpected upstream credentials", tc.path)
+		}
+		if got.Get("X-Request-ID") != "test-id" || !reflect.DeepEqual(req.Header, before) {
+			t.Fatal("lost request ID or mutated client headers")
+		}
+	}
+}
+
 func TestChatCompletionsProxiesRequest(t *testing.T) {
 	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.URL.Path != "/chat/completions" {
