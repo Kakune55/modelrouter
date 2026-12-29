@@ -12,7 +12,8 @@ header{padding:10px 20px}.layout{display:block;max-width:none;padding:0 16px 12p
 @media(min-width:1100px){#form.graph{display:grid;grid-template-columns:minmax(0,1fr) clamp(255px,22vw,360px)}.graphbar,.traceWrap{grid-column:1/-1}.viewport,.inspector{height:max(260px,calc(100dvh - 237px))}.inspector{overflow:auto;border-left:1px solid var(--line)}}
 @media(max-width:760px){.layout{padding-inline:8px}.graphbar{gap:6px}.graphbar strong{font-size:13px}.graphbar select{max-width:48%}}
 .viewport{--lane-gap:clamp(76px,7vw,136px);--board-width:calc(800px + 3 * var(--lane-gap))}
-.stage{width:calc(max(100%,var(--board-width)) + 2 * var(--pan-room))}.board{min-width:var(--board-width);column-gap:var(--lane-gap)}
+.viewport{container-type:inline-size;overflow-anchor:none}.stage{overflow:clip}.board{width:100cqw;min-width:var(--board-width);column-gap:var(--lane-gap);transform-origin:0 0}
+.zoomControls{display:flex;align-items:center;gap:5px}.zoomControls output{min-width:5ch;text-align:center;font-variant-numeric:tabular-nums}
 .nodeTitle[data-port]{border-left:4px solid var(--port);padding-left:7px}
 .flowDots{fill:none;stroke:#fff;stroke-width:3;stroke-linecap:round;stroke-dasharray:0.1 41.9;pointer-events:none;animation:routeFlow 1.25s linear infinite}
 @keyframes routeFlow{to{stroke-dashoffset:-42}}
@@ -427,7 +428,7 @@ function renderNode(host,p,s,title,actions=[],depth=0){const v=get(p),k=p.at(-1)
  else{input=el('input');input.type=s==='secret'?'password':s==='int'?'number':'text';input.value=v;input.autocomplete='off';input.spellcheck=false;input.onchange=()=>{if(s==='int'&&(!input.value||!Number.isSafeInteger(input.valueAsNumber))){input.value=v;say('请输入安全范围内的整数');return}save(s==='int'?input.valueAsNumber:input.value,false)};if(s==='secret')actions.unshift(btn('显隐',()=>{input.type=input.type==='password'?'text':'password'}))}input.id=id;row.append(input,...actions)
 }
 const graphInfo=['路由图','选中节点查看候选与回退路径。拖动连接点可更换目标；点击引用或端点可编辑其属性。图中仅显示配置，不代表实时健康状态。'];
-let selected=null,overlay=null,drag=null,graphResize,scrollXGraph=null,scrollYGraph=null;
+let selected=null,overlay=null,drag=null,graphResize,graphZoom=100,scrollXGraph=null,scrollYGraph=null;
 const mapOf=v=>obj(v)?v:{};
 // Match the proxy's byte-oriented wildcard rules, including '?' for one UTF-8 byte.
 function wildcard(pattern,name){
@@ -484,9 +485,30 @@ function renderGraph(){
  const toolbar=el('div');toolbar.className='graphbar';toolbar.append(el('strong',`${Object.keys(models).length} 个模型 / ${Object.keys(groups).length} 个路由组`));
  const filter=el('select');filter.setAttribute('aria-label','访问组规则预览');filter.append(new Option('不显示访问组规则',''));for(const key of Object.keys(access))filter.append(new Option('规则预览：'+key,key));filter.value=overlay??'';filter.onchange=()=>{overlay=filter.value||null;render()};toolbar.append(filter);
  const view=el('div'),stage=el('div'),board=el('div'),inspector=el('section'),trace=el('div');view.className='viewport';stage.className='stage';board.className='board';inspector.className='inspector';trace.className='traceWrap';stage.append(board);view.append(stage);host.append(toolbar,trace,view,inspector);
- view.tabIndex=0;view.setAttribute('role','region');view.setAttribute('aria-label','路由画布，拖动空白处或使用方向键平移');view.title='拖动空白处平移画布';
+ view.tabIndex=0;view.setAttribute('role','region');view.setAttribute('aria-label','路由画布，拖动空白处或使用方向键平移');view.title='拖动空白处平移画布，Ctrl / ⌘ + 滚轮缩放';
  const origin=parseFloat(getComputedStyle(view).getPropertyValue('--pan-room'));
- toolbar.append(btn('复位视图',()=>view.scrollTo({left:origin,top:origin,behavior:matchMedia('(prefers-reduced-motion:reduce)').matches?'auto':'smooth'})));
+ const controls=el('div'),percent=el('output'),minus=btn('−',()=>zoomTo(graphZoom-10)),plus=btn('+',()=>zoomTo(graphZoom+10));
+ controls.className='zoomControls';minus.setAttribute('aria-label','缩小画布');plus.setAttribute('aria-label','放大画布');percent.title='Ctrl / ⌘ + 滚轮缩放';
+ controls.append(minus,percent,plus,btn('复位视图',()=>{graphZoom=100;sizeStage();view.scrollTo(origin,origin)}));toolbar.append(controls);
+ function sizeStage(){
+  const scale=graphZoom/100;
+  board.style.transform=`scale(${scale})`;
+  // Transforms don't resize the layout box. Keep the scroll area in screen pixels.
+  stage.style.width=Math.ceil(board.offsetWidth*scale+2*origin)+'px';
+  stage.style.height=Math.ceil(board.offsetHeight*scale+2*origin)+'px';
+  percent.value=graphZoom+'%';minus.disabled=graphZoom<=30;plus.disabled=graphZoom>=200;
+ }
+ function zoomTo(value,x=view.clientWidth/2,y=view.clientHeight/2){
+  const next=Math.max(30,Math.min(200,value));if(next===graphZoom||pan)return;
+  const ratio=next/graphZoom,left=view.scrollLeft,top=view.scrollTop;
+  graphZoom=next;sizeStage();
+  view.scrollTo(origin+(left+x-origin)*ratio-x,origin+(top+y-origin)*ratio-y);
+ }
+ view.addEventListener('wheel',e=>{
+  if(!(e.ctrlKey||e.metaKey)||!e.deltaY)return;
+  e.preventDefault();const r=view.getBoundingClientRect();
+  zoomTo(graphZoom-Math.sign(e.deltaY)*10,e.clientX-r.left-view.clientLeft,e.clientY-r.top-view.clientTop);
+ },{passive:false});
  view.onkeydown=e=>{const d={ArrowLeft:[-1,0],ArrowRight:[1,0],ArrowUp:[0,-1],ArrowDown:[0,1]}[e.key];if(!d||e.target!==view)return;e.preventDefault();const s=e.shiftKey?240:60;view.scrollBy({left:d[0]*s,top:d[1]*s,behavior:'smooth'})};
  let pan=null;
  view.onpointerdown=e=>{
@@ -536,10 +558,10 @@ function renderGraph(){
     const palette=['#2369ad','#ab5322','#008477','#8351ab','#ad406a','#607c25','#416586'];
     const colors=new Map();for(const [key,target] of targets){const color=palette[colors.size%palette.length];colors.set(key,color);target.dataset.port='';target.style.setProperty('--port',color)}
     function lines(){
-     if(!board.isConnected)return;const rect=board.getBoundingClientRect();svg.replaceChildren();
+     if(!board.isConnected)return;sizeStage();const rect=board.getBoundingClientRect(),scale=graphZoom/100;svg.replaceChildren();
      const highlighted=document.createDocumentFragment();
      for(const [out,key,lit] of sources){
-      const target=targets.get(key),a=out.getBoundingClientRect(),b=target.getBoundingClientRect(),x=out.closest('article').getBoundingClientRect().right-rect.left,y=a.top+a.height/2-rect.top,X=target.closest('article').getBoundingClientRect().left-rect.left,Y=b.top+b.height/2-rect.top,mid=(x+X)/2;
+      const target=targets.get(key),a=out.getBoundingClientRect(),b=target.getBoundingClientRect(),x=(out.closest('article').getBoundingClientRect().right-rect.left)/scale,y=(a.top+a.height/2-rect.top)/scale,X=(target.closest('article').getBoundingClientRect().left-rect.left)/scale,Y=(b.top+b.height/2-rect.top)/scale,mid=(x+X)/2;
       const l=document.createElementNS(ns,'path');l.setAttribute('d',`M${x} ${y} C${mid} ${y},${mid} ${Y},${X} ${Y}`);l.setAttribute('fill','none');l.setAttribute('stroke',colors.get(key));l.setAttribute('stroke-width',lit?'4.5':'1.75');l.setAttribute('opacity',lit?'1':'.55');(lit?highlighted:svg).append(l);
       if(lit){const dots=l.cloneNode(false);dots.setAttribute('class','flowDots');highlighted.append(dots)}
      }
